@@ -111,5 +111,20 @@ await test('T-05 占用自愈：持有方退出后，下一个非 force 注册�
   b2.ws.close(); await server.stop();
 });
 
+await test('T-06 探测期间 sweep() 刷新 alive 不得把健康持有方误判为僵尸踢掉', async () => {
+  const { server, url, master } = await makeRelay();
+  const a = await register(url, master, { proto: 2 });
+  // 非 force 注册发起 2.5s 探测；500ms 后手动触发 sweep()（清零 prev.alive 并发心跳 ping）
+  const bP = register(url, master, { proto: 2 });
+  await sleep(500);
+  server.sweep();
+  const b = await bP;
+  assert.equal(b.first.type, 'occupied', '健康持有方在探测期间即使经历 sweep 也不应被误踢');
+  await closed(b.ws);
+  assert.equal(a.ws.readyState, WebSocket.OPEN, '持有方连接保持存活');
+  a.ws.close();
+  await server.stop();
+});
+
 console.log(`verify-relay-takeover: ${passed}/${passed + failed} passed`);
 process.exit(failed ? 1 : 0);

@@ -85,6 +85,8 @@ await test('A-01 /admin 配置后 200 且含登录界面（含 JS 语法门禁�
   fs.writeFileSync(tmp, body);
   const chk = (await import('node:child_process')).spawnSync('node', ['--check', tmp]);
   assert.equal(chk.status, 0, `admin.js 语法错误: ${chk.stderr.toString().slice(0, 200)}`);
+  assert.ok(body.includes('s.expiresAt === null || s.expiresAt > Date.now()'), '长期子码(expiresAt=null)应判为有效');
+  assert.ok(body.includes("s.expiresAt === null ? 'permanent'"), 'CSV 导出长期子码应标为 permanent');
 });
 
 await test('A-02 错密码 401 ×5 → 第 6 次 429 锁定', async () => {

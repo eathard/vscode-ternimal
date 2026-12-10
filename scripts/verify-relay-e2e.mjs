@@ -743,6 +743,49 @@ test('E2E-13 TC-R4-02 子集：E2E 加密（AES-256-GCM）—— 中继只见密
   await rs.server.stop();
 });
 
+test('E2E-14 真实 relayPlugin 4005→4001 致命关闭码透传 + occupied→forceRegister 无重连残留', async () => {
+  const rs = await startRemoteServer();
+  const relay = await startRelay();
+  const plugin1 = forkPlugin({
+    relayUrl: `http://127.0.0.1:${relay.port}`, masterCode: relay.master,
+    localPort: rs.port, fingerprint: rs.fingerprint,
+  });
+  await plugin1.waitFor((m) => m.type === 'status' && m.state === 'registered');
+  const issue = await fetch(`http://127.0.0.1:${relay.port}/api/channels/subcodes`, {
+    method: 'POST', headers: { authorization: `Bearer ${relay.master}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ label: 'e2e-14' }),
+  }).then((r) => r.json());
+
+  // ① 真实插件管道收到宿主 4005 (AUTH_DENIED) 后，不得用 terminate() 吞掉关闭码；
+  // 必须 close(4005) 触发 RelayServer HOST_FATAL_TO_RELAY → 远端收到 4001（致命）。
+  const c = await remoteClient(relay.port, issue.subCode, 'wrong-token-entirely-xxxx');
+  const closeCode = await new Promise((res) => c.ws.once('close', (code) => res(code)));
+  assert.equal(closeCode, 4001, `真实插件透传 4005 → 客户端收到 4001（实得 ${closeCode}）`);
+
+  // ② plugin2 撞上活 plugin1 → occupied，随后 force-register 接管；
+  // plugin1 收到 taken-over 进入 parked 不得再抢回，plugin2 稳定保持 registered。
+  const plugin2 = forkPlugin({
+    relayUrl: `http://127.0.0.1:${relay.port}`, masterCode: relay.master,
+    localPort: rs.port, fingerprint: rs.fingerprint,
+  });
+  await plugin2.waitFor((m) => m.type === 'status' && m.state === 'occupied', 8000);
+  const cmdId = crypto.randomUUID();
+  plugin2.post({ type: 'cmd', id: cmdId, cmd: 'force-register' });
+  await plugin2.waitFor((m) => m.type === 'status' && m.state === 'registered', 8000);
+  await plugin1.waitFor((m) => m.type === 'status' && m.state === 'parked', 8000);
+  await sleep(1200);
+  const pingId = crypto.randomUUID();
+  plugin2.post({ type: 'cmd', id: pingId, cmd: 'ping' });
+  const pingReply = await plugin2.waitFor((m) => m.type === 'cmd-reply' && m.id === pingId, 4000);
+  assert.equal(pingReply.state, 'registered', 'forceRegister 后稳定保持 registered');
+
+  plugin1.post({ type: 'shutdown' });
+  plugin2.post({ type: 'shutdown' });
+  await Promise.all([plugin1.exited(), plugin2.exited()]);
+  await relay.server.stop();
+  await rs.server.stop();
+});
+
 let passed = 0;
 let failed = 0;
 for (const [name, fn] of tests) {
