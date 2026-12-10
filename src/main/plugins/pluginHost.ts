@@ -9,6 +9,8 @@
 // 控制通道断链由插件子进程内部退避重连（TC-R2-08）。
 
 import { utilityProcess, type UtilityProcess, app } from 'electron';
+import type { RelayPluginState, RelayStatusEvent } from '../../shared/ipcChannels';
+export type { RelayPluginState, RelayStatusEvent };
 
 /**
  * NODE_EXTRA_CA_CERTS 注入（覆盖式：该变量只接受单一路径，冒号拼接会使整串失效）。
@@ -30,21 +32,6 @@ export interface RelayPluginConfig {
   fingerprint: string;
 }
 
-export type RelayPluginState =
-  | 'stopped'
-  | 'starting'
-  | 'registered'
-  | 'reconnecting';
-
-export interface RelayStatusEvent {
-  state: RelayPluginState;
-  detail: string;
-  pipes: number;
-  /** 插件子进程 pid（0 = 未知；崩溃重启观测用）。 */
-  pid: number;
-}
-
-/** 插件子进程上报事件的父进程侧视图。 */
 export interface RelayPluginEvents extends EventEmitter {
   on(event: 'status', listener: (e: RelayStatusEvent) => void): this;
   on(event: 'stopped', listener: () => void): this;
@@ -61,7 +48,10 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
   private restartTimer: NodeJS.Timeout | null = null;
   private lastPid = 0;
   private reqSeq = 0;
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private pending = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }
+  >();
 
   get currentState(): RelayPluginState {
     return this.state;
@@ -110,6 +100,9 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
 
     child.on('message', (msg: Record<string, unknown>) => this.onChildMessage(msg));
     child.once('exit', (code) => {
+      // 若 stop() 强杀超时后已 start() 拉起新子进程，忽略旧子进程迟到的 exit 事件，
+      // 防止误置空新 child 引用或触发双进程并行。
+      if (this.child !== child) return;
       this.child = null;
       this.rejectAllPending(new Error(`relay plugin exited (${code})`));
       if (this.stopping) {
@@ -144,6 +137,7 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
       const id = Number(msg['id']);
       const p = this.pending.get(id);
       if (p) {
+        clearTimeout(p.timer);
         this.pending.delete(id);
         if (msg['ok']) p.resolve(msg);
         else p.reject(new Error(String(msg['error'] ?? `status ${msg['status']}`)));
@@ -200,7 +194,10 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
   }
 
   private rejectAllPending(err: Error): void {
-    for (const p of this.pending.values()) p.reject(err);
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
     this.pending.clear();
   }
 
@@ -239,11 +236,11 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
     return new Promise((resolve, reject) => {
       if (!this.child) return reject(new Error('relay plugin not running'));
       const id = ++this.reqSeq;
-      this.pending.set(id, { resolve, reject });
-      this.child!.postMessage({ type: 'cmd', id, ...payload });
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         if (this.pending.delete(id)) reject(new Error('relay plugin request timeout'));
       }, 10_000);
+      this.pending.set(id, { resolve, reject, timer });
+      this.child!.postMessage({ type: 'cmd', id, ...payload });
     });
   }
 }

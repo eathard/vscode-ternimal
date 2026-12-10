@@ -78,6 +78,8 @@ interface ClientState {
   sawPong: boolean;
   /** false until a first-frame `auth` succeeds (relay/loopback path only). */
   authenticated: boolean;
+  /** true while async E2EE key derivation is pending for auth-response. */
+  authInFlight: boolean;
   authDeadline: NodeJS.Timeout | null;
   /** R-M4-A: 本连接签发的挑战 nonce（认证成功/失败即清）。 */
   authNonce: string | null;
@@ -85,6 +87,8 @@ interface ClientState {
   e2eeKey: CryptoKey | null;
   /** R-M4-B: 加密发送链（Promise 串行，保证 seal 完成顺序 = 发送顺序）。 */
   e2eeQueue: Promise<void>;
+  /** R-M4-B: 解密接收链（Promise 串行，防止乱序及断线后执行）。 */
+  e2eeInQueue: Promise<void>;
   /** 客户端能力宣告（auth-response.caps，wire-compat 协商通道；未知项
    * 原样保留——由使用方按需检查，host 不解释）。 */
   caps: string[];
@@ -236,6 +240,7 @@ export class RemoteServer {
     this.unsubscribeRegistry.forEach((fn) => fn());
     this.unsubscribeRegistry = [];
     for (const client of this.clients) {
+      if (client.authDeadline) clearTimeout(client.authDeadline);
       client.ws.terminate();
     }
     this.clients.clear();
@@ -256,6 +261,13 @@ export class RemoteServer {
 
   get connectedClients(): number {
     return this.clients.size;
+  }
+
+  /** 主动踢出全部已连接远程客户端（用于托盘「重置访问令牌」即时使旧会话失效）。 */
+  disconnectAllClients(code: number = WS.ERROR_CODES.AUTH_REQUIRED, reason = 'token rotated'): void {
+    for (const client of [...this.clients]) {
+      this.failWith(client, code, reason);
+    }
   }
 
   // ---------- HTTP ----------
@@ -378,10 +390,12 @@ export class RemoteServer {
       attached: new Set(),
       sawPong: true,
       authenticated: !pendingAuth,
+      authInFlight: false,
       authDeadline: null,
       authNonce: null,
       e2eeKey: null,
       e2eeQueue: Promise.resolve(),
+      e2eeInQueue: Promise.resolve(),
       caps: [],
     };
     this.clients.add(client);
@@ -452,12 +466,16 @@ export class RemoteServer {
 
     // R-M4-B: 加密连接上业务帧必须走 secure 信封（明文业务帧 = 协议违例）。
     if (msg.type === 'secure') {
-      if (!client.e2eeKey) {
+      const key = client.e2eeKey;
+      if (!key) {
         this.failWith(client, WS.ERROR_CODES.BAD_MESSAGE, 'unexpected secure frame');
         return;
       }
-      void openFrame(client.e2eeKey, raw)
-        .then((inner) => {
+      client.e2eeInQueue = client.e2eeInQueue
+        .then(async () => {
+          if (!this.clients.has(client) || client.ws.readyState !== WebSocket.OPEN) return;
+          const inner = await openFrame(key, raw);
+          if (!this.clients.has(client) || client.ws.readyState !== WebSocket.OPEN) return;
           const parsed = inner === null ? null : parseClientMessage(inner);
           if (!parsed || parsed.type === 'secure') {
             this.failWith(client, WS.ERROR_CODES.BAD_MESSAGE, 'bad secure frame');
@@ -466,7 +484,9 @@ export class RemoteServer {
           this.dispatchClient(client, parsed);
         })
         .catch(() => {
-          this.failWith(client, WS.ERROR_CODES.BAD_MESSAGE, 'bad secure frame');
+          if (this.clients.has(client) && client.ws.readyState === WebSocket.OPEN) {
+            this.failWith(client, WS.ERROR_CODES.BAD_MESSAGE, 'bad secure frame');
+          }
         });
       return;
     }
@@ -489,7 +509,7 @@ export class RemoteServer {
 
     switch (msg.type) {
       case 'auth-response': {
-        if (client.authenticated) {
+        if (client.authenticated || client.authInFlight) {
           this.failWith(client, WS.ERROR_CODES.BAD_MESSAGE, 'already authenticated');
           return;
         }
@@ -504,26 +524,38 @@ export class RemoteServer {
           this.failWith(client, WS.ERROR_CODES.AUTH_DENIED, 'invalid response');
           return;
         }
-        client.authenticated = true;
         if (msg.type === 'auth-response' && msg.caps) client.caps = msg.caps;
-        if (client.authDeadline) {
-          clearTimeout(client.authDeadline);
-          client.authDeadline = null;
-        }
         if (this.relayE2EE && msg.enc === 1) {
-          // R-M4-B：先派生会话密钥再回 auth-ok{enc:1}，此后双向全密文。
+          // R-M4-B：密钥就绪前保持 authenticated=false，防止异步窗口内
+          // subscribeRegistry() 推送明文 tabs/title 泄密；先派生密钥再放行。
+          client.authInFlight = true;
           void this.auth
             .deriveRelaySessionKey(nonce)
             .then((key) => {
+              client.authInFlight = false;
+              if (!this.clients.has(client) || client.ws.readyState !== WebSocket.OPEN) return;
+              if (client.authDeadline) {
+                clearTimeout(client.authDeadline);
+                client.authDeadline = null;
+              }
               client.e2eeKey = key;
+              client.authenticated = true;
               this.sendTo(client, { type: 'auth-ok', enc: 1, clientId: client.id, ...(this.hostCaps.length ? { caps: this.hostCaps } : {}) } as WsAuthOkMsg);
               this.sendTo(client, { type: 'tabs', tabs: this.registry.list() } as WsTabsMsg);
             })
             .catch(() => {
-              this.failWith(client, WS.ERROR_CODES.AUTH_DENIED, 'e2ee unavailable');
+              client.authInFlight = false;
+              if (this.clients.has(client)) {
+                this.failWith(client, WS.ERROR_CODES.AUTH_DENIED, 'e2ee unavailable');
+              }
             });
           return;
         }
+        if (client.authDeadline) {
+          clearTimeout(client.authDeadline);
+          client.authDeadline = null;
+        }
+        client.authenticated = true;
         this.sendTo(client, { type: 'auth-ok', clientId: client.id, ...(this.hostCaps.length ? { caps: this.hostCaps } : {}) } as WsAuthOkMsg);
         this.sendTo(client, { type: 'tabs', tabs: this.registry.list() } as WsTabsMsg);
         return;
@@ -836,7 +868,7 @@ export class RemoteServer {
   }
 
   private rawSend(client: ClientState, wire: string): void {
-    if (client.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.clients.has(client) || client.ws.readyState !== WebSocket.OPEN) return;
     if (client.ws.bufferedAmount > this.slowClientBytes) {
       client.ws.terminate();
       this.clients.delete(client);

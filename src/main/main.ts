@@ -245,6 +245,7 @@ async function startRemoteServer(portOverride?: number): Promise<void> {
       certFingerprint: tls.fingerprint,
       showWindow: createWindow,
       shutdown,
+      onRotateToken: () => remoteServer?.disconnectAllClients(),
       relay: {
         state: () => relayForTray.stateSummary,
         copyShareLink: async () => {

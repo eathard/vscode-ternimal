@@ -36,12 +36,17 @@ export async function ensureCertificate(certDir: string, certPathOverride?: stri
       const cert = fs.readFileSync(certFile, 'utf8');
       const key = fs.readFileSync(keyFile, 'utf8');
       // P2：有效期校验——过期证书继续服役会让所有客户端吃 TLS 错误且无
-      // 自愈。解析 notAfter，过期（或 7 天内到期）即走重签分支。
-      const m = /Not After\s*:\s*([^\n]+)/.exec(cert);
+      // 自愈。直接用 X509Certificate 读取 ASN.1 validTo，过期或 7 天内
+      // 到期即触发重签（旧正则 /Not After/ 在标准 PEM 上永远匹配不到）。
       let expired = false;
-      if (m) {
-        const notAfter = Date.parse(m[1].trim());
-        if (Number.isFinite(notAfter) && notAfter - Date.now() < 7 * 86_400_000) expired = true;
+      if (!certPathOverride) {
+        try {
+          const x509 = new crypto.X509Certificate(cert);
+          const notAfter = Date.parse(x509.validTo);
+          if (Number.isFinite(notAfter) && notAfter - Date.now() < 7 * 86_400_000) expired = true;
+        } catch {
+          expired = true;
+        }
       }
       if (!expired && cert.includes('CERTIFICATE') && key.includes('PRIVATE KEY')) {
         return { cert, key, fingerprint: fingerprintPem(cert), generated: false };

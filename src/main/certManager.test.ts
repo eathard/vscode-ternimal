@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import * as selfsigned from 'selfsigned';
 import { ensureCertificate, fingerprintPem } from './certManager';
 
 describe('ensureCertificate', () => {
@@ -38,5 +39,21 @@ describe('ensureCertificate', () => {
     expect(second.generated).toBe(false);
     expect(second.fingerprint).toBe(first.fingerprint);
     expect(fingerprintPem(first.cert)).toBe(first.fingerprint);
+  });
+
+  it('regenerates managed certificate when expiring within 7 days', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ternimal-cert-exp-'));
+    const shortLived = await selfsigned.generate(
+      [{ name: 'commonName', value: 'Ternimal' }],
+      { keySize: 2048, algorithm: 'sha256', notAfterDate: new Date(Date.now() + 2 * 86_400_000) }
+    );
+    fs.writeFileSync(path.join(dir, 'ternimal-cert.pem'), shortLived.cert, { mode: 0o644 });
+    fs.writeFileSync(path.join(dir, 'ternimal-key.pem'), shortLived.private, { mode: 0o600 });
+
+    const renewed = await ensureCertificate(dir);
+    expect(renewed.generated).toBe(true);
+    expect(renewed.fingerprint).not.toBe(fingerprintPem(shortLived.cert));
+    const parsed = new crypto.X509Certificate(renewed.cert);
+    expect(Date.parse(parsed.validTo) - Date.now()).toBeGreaterThan(300 * 86_400_000);
   });
 });

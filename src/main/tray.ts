@@ -47,6 +47,8 @@ export interface TrayDeps {
   showWindow: () => void;
   /** Full application shutdown: PTYs, server, quit. */
   shutdown: () => Promise<void> | void;
+  /** Optional hook called after rotating token so active WS sessions drop immediately. */
+  onRotateToken?: () => void;
   /** R-M2 relay surface (optional — absent when relay code path disabled). */
   relay?: {
     /** off = 未启用 / conn = 连接中 / on = 已注册（TC-R2-01 tray 状态）。 */
@@ -147,6 +149,7 @@ export class TrayController {
         label: t(deps.locale, 'tray.rotateToken'),
         click: () => {
           deps.auth.rotateToken();
+          deps.onRotateToken?.();
           this.rebuildMenu();
           void this.showAccessInfo(); // new QR immediately
         },

@@ -316,6 +316,7 @@ export class RelayController {
       IPC.RELAY_PREVIEW_TOKEN,
       IPC.RELAY_APPLY_TOKEN,
     ]) {
+      ipcMain.removeHandler(ch);
       ipcMain.removeAllListeners(ch);
     }
   }

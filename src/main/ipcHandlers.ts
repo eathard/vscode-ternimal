@@ -90,6 +90,15 @@ export function registerIpcHandlers(
 }
 
 export function unregisterIpcHandlers(): void {
+  for (const ch of [
+    IPC.APP_INSTANCE_INFO,
+    IPC.PTY_SPAWN,
+    IPC.TABS_LIST,
+    IPC.TABS_GET_REPLAY,
+    IPC.GET_DEFAULT_SHELL,
+  ]) {
+    ipcMain.removeHandler(ch);
+  }
   Object.values(IPC).forEach((channel) => {
     ipcMain.removeAllListeners(channel);
   });
