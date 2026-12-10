@@ -64,6 +64,7 @@ export class MemoryStore {
       createdAt: Date.now(),
       expiresAt: Date.now() + ttl * 3600_000,
       revoked: false,
+      revokedAt: null,
       stats: { bytes: 0, joins: 0 },
     };
     ch.subcodes.set(id, rec);
@@ -108,18 +109,28 @@ export class MemoryStore {
     return this.byCode.get(sha256Hex(code)) ?? null;
   }
 
-  /** P2：驱逐「已过期/已吊销且无管道」的子码记录（sweep 周期调用）。 */
-  gcSubCodes() {
+  /** P2：驱逐「已过期/已吊销超过宽限期」的子码记录（sweep 周期调用）。
+   * 保留 24h 宽限期：让已吊销/过期书签在短期内返回 4009/4008 而非退化成
+   * 4001 BAD_CODE 触发限速锁，同时保留面板「删除(purge)」交互的可见窗口。 */
+  gcSubCodes(graceMs = 24 * 3600_000) {
     const now = Date.now();
+    const overCap = this.byCode.size > 10_000;
+    const shouldEvict = (sc) => {
+      if (sc.revoked) {
+        return overCap || now - (sc.revokedAt ?? 0) >= graceMs;
+      }
+      if (sc.expiresAt !== null && sc.expiresAt <= now) {
+        return overCap || now - sc.expiresAt >= graceMs;
+      }
+      return false;
+    };
     for (const ch of this.channels.values()) {
       for (const [id, sc] of ch.subcodes) {
-        const dead = sc.revoked || (sc.expiresAt !== null && sc.expiresAt <= now);
-        if (dead) ch.subcodes.delete(id);
+        if (shouldEvict(sc)) ch.subcodes.delete(id);
       }
     }
     for (const [hash, sc] of this.byCode) {
-      const dead = sc.revoked || (sc.expiresAt !== null && sc.expiresAt <= now);
-      if (dead) this.byCode.delete(hash);
+      if (shouldEvict(sc)) this.byCode.delete(hash);
     }
   }
 
@@ -132,6 +143,7 @@ export class MemoryStore {
     const sc = ch?.subcodes.get(subCodeId);
     if (!sc) return null;
     sc.revoked = true;
+    sc.revokedAt = Date.now();
     return sc;
   }
 

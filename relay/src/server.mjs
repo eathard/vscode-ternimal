@@ -338,9 +338,14 @@ export class RelayServer {
         } else {
           // 新客户端非 force：活性探测。旧连接 2.5s 内回 pong = 真活着 → 占用；
           // 不回（僵尸/半开，即正常换机场景）→ 自动接管，用户零感知。
-          prev.alive = false;
+          // 独立 probePong 标志，不复用 prev.alive —— sweep() 每 30s 会清零
+          // ch.control.alive，共享字段会把健康主机误判为僵尸踢掉。
+          let probePong = false;
+          const onProbePong = () => { probePong = true; };
+          prev.ws.on('pong', onProbePong);
           try { prev.ws.ping(); } catch { /* gone */ }
           setTimeout(() => {
+            prev.ws.off('pong', onProbePong);
             if (ws.readyState !== OPEN) return;
             if (ch.control !== prev) {
               if (!ch.control) { acceptRegister(); return; } // 探测期间旧连接自然死亡
@@ -348,7 +353,7 @@ export class RelayServer {
               this.errorThenClose(ws, CLOSE.OCCUPIED, 'master in use');
               return; // 探测期间第三方注册成功 → 占用语义不变
             }
-            if (prev.alive) {
+            if (probePong) {
               try { ws.send(JSON.stringify({ type: CTRL.OCCUPIED })); } catch { /* gone */ }
               this.errorThenClose(ws, CLOSE.OCCUPIED, 'master in use');
               this.info(`channel ${channelId.slice(0, 8)}… register rejected: occupied (${ip})`);

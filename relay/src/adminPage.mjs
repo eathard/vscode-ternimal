@@ -164,7 +164,7 @@ export const ADMIN_JS = `// admin.js — 管理页逻辑：登录 → 总览轮�
         h += '<table><tr><th>子码</th><th>标签</th><th>状态</th><th>到期</th><th>剩余</th><th>joins</th><th>bytes</th><th></th></tr>';
         (c.subcodes || []).forEach(function (s) {
           var st = s.revoked ? '<span class="tag rev">已吊销</span>'
-            : (s.expiresAt > Date.now() ? '<span class="tag ok">有效</span>' : '<span class="tag off">已过期</span>');
+            : (s.expiresAt === null || s.expiresAt > Date.now() ? '<span class="tag ok">有效</span>' : '<span class="tag off">已过期</span>');
           var rem = s.revoked ? '—' : fmtRem(s.expiresAt === null ? null : s.expiresAt - Date.now());
           var due = s.expiresAt === null ? '长期' : fmtWhen(s.expiresAt);
           var rn = s.revoked ? '' :
@@ -383,7 +383,7 @@ export const ADMIN_JS = `// admin.js — 管理页逻辑：登录 → 总览轮�
     var rows = [['channel', 'label', 'subcode', 'revoked', 'expiresAt', 'joins', 'bytes']];
     (DATA.channels || []).forEach(function (c) {
       (c.subcodes || []).forEach(function (s) {
-        rows.push([c.id, s.label || '', s.code, s.revoked, new Date(s.expiresAt).toISOString(), s.stats.joins, s.stats.bytes]);
+        rows.push([c.id, s.label || '', s.code, s.revoked, s.expiresAt === null ? 'permanent' : new Date(s.expiresAt).toISOString(), s.stats.joins, s.stats.bytes]);
       });
       if (!(c.subcodes || []).length) rows.push([c.id, '(no subcodes)', '', '', '', c.joins, c.bytesIn + c.bytesOut]);
     });

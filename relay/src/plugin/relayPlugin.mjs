@@ -45,7 +45,16 @@ let cfg = null; // { relayUrl, masterCode, localPort, fingerprint }
 let control = null; // WebSocket | null
 let state = 'starting';
 let backoffMs = 1000;
+let reconnectTimer = null;
+let occupiedProbeTimer = null;
 const pipes = new Set(); // { relayWs, localWs, closed }
+
+function clearControlTimers() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  clearTimeout(occupiedProbeTimer);
+  occupiedProbeTimer = null;
+}
 
 const LOOP_RETRIES_BEFORE_SLOW = 3;
 let connectAttempts = 0;
@@ -69,10 +78,17 @@ function sha256ColonHex(der) {
 
 function dialControl(opts = {}) {
   if (!cfg) return;
+  clearControlTimers();
   const url = `${wsBase(cfg.relayUrl)}/control`;
   const ws = new WebSocket(url);
   let registered = false;
+  const prevControl = control;
   control = ws;
+  if (prevControl && prevControl !== ws) {
+    // 立即终止被取代的旧控制连接；其 close 回调见 control !== prevControl 直接退出，
+    // 不会误杀新连接管道或触发重复重连。
+    try { prevControl.terminate(); } catch { /* gone */ }
+  }
 
   // 心跳失活看门狗：服务端以 ws 协议层 ping（30s/次）保活，不是 JSON 消息！
   // 活性必须追踪协议层：ping/pong/message 任一到达即视为活着。
@@ -122,7 +138,9 @@ function dialControl(opts = {}) {
   });
 
   ws.on('close', () => {
-    if (control === ws) control = null;
+    clearInterval(watchdog);
+    if (control !== ws) return; // 已被 forceRegister / 新 dialControl / shutdown 取代
+    control = null;
     reapAllPipes();
     if (state === 'stopped' || state === 'parked') return; // 驻停：等人工夺回
     if (state === 'occupied') { scheduleOccupiedProbe(); return; } // 占用：30s 静默探测
@@ -132,27 +150,31 @@ function dialControl(opts = {}) {
 }
 
 function scheduleReconnect(nextState) {
+  clearTimeout(reconnectTimer);
   connectAttempts += 1;
   const cap = connectAttempts > LOOP_RETRIES_BEFORE_SLOW ? 30_000 : 4_000;
-  const jitter = Math.random() * 0.3 * Math.min(backoffMs, cap);
-  const delay = Math.min(backoffMs, cap) * (0.7 + Math.random() * 0.6);
+  const base = Math.min(backoffMs, cap);
+  const delay = base * (0.7 + Math.random() * 0.6);
   backoffMs = Math.min(backoffMs * 2, 30_000);
-  setState(nextState, `retry in ${Math.round(delay + jitter)}ms`);
-  setTimeout(() => { if (state !== 'stopped') dialControl(); }, delay + jitter);
+  setState(nextState, `retry in ${Math.round(delay)}ms`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (state !== 'stopped') dialControl();
+  }, delay);
 }
 
-let occupiedProbeTimer = null;
 function scheduleOccupiedProbe() {
   clearTimeout(occupiedProbeTimer);
   setState('occupied', 'probe in 30s');
   occupiedProbeTimer = setTimeout(() => {
+    occupiedProbeTimer = null;
     if (state === 'occupied') dialControl(); // 非 force 探测：持有方已退则自动接管
   }, 30_000);
 }
 
 /** 人工意图：强制接管（occupied 时）或夺回（parked 时）。面板按钮触发。 */
 function forceRegister() {
-  clearTimeout(occupiedProbeTimer);
+  clearControlTimers();
   setState('starting', 'force register');
   dialControl({ force: true });
 }
@@ -179,7 +201,20 @@ function dialPipe(clientId) {
   const earlyFromRelay = [];
   const earlyFromLocal = [];
   let earlyBytes = 0;
-  relayWs.on('message', (data, isBinary) => {
+  let dialTimer = null;
+
+  const abort = (why) => {
+    if (pipe.closed || pipe.spliced) return;
+    clearTimeout(dialTimer);
+    pipe.closed = true;
+    pipes.delete(pipe);
+    try { relayWs.terminate(); } catch { /* gone */ }
+    try { localWs.terminate(); } catch { /* gone */ }
+    parent.post({ type: 'pipe-aborted', clientId, why });
+  };
+  dialTimer = setTimeout(() => abort('dial timeout'), 15_000);
+
+  const onPreRelayMsg = (data, isBinary) => {
     if (pipe.closed || pipe.spliced) return;
     earlyBytes += data.length;
     if (earlyBytes > 64 * 1024) {
@@ -187,8 +222,8 @@ function dialPipe(clientId) {
       return;
     }
     earlyFromRelay.push([data, isBinary]);
-  });
-  localWs.on('message', (data, isBinary) => {
+  };
+  const onPreLocalMsg = (data, isBinary) => {
     if (pipe.closed || pipe.spliced) return;
     earlyBytes += data.length;
     if (earlyBytes > 64 * 1024) {
@@ -196,16 +231,14 @@ function dialPipe(clientId) {
       return;
     }
     earlyFromLocal.push([data, isBinary]);
-  });
-
-  const abort = (why) => {
-    if (pipe.closed) return;
-    pipe.closed = true;
-    pipes.delete(pipe);
-    try { relayWs.terminate(); } catch { /* gone */ }
-    try { localWs.terminate(); } catch { /* gone */ }
-    parent.post({ type: 'pipe-aborted', clientId, why });
   };
+  const onPreRelayErr = () => abort('relay pipe error');
+  const onPreLocalErr = () => abort('local ws error');
+  const onPreRelayClose = () => abort('relay pipe closed');
+  const onPreLocalClose = () => abort('local ws closed');
+
+  relayWs.on('message', onPreRelayMsg);
+  localWs.on('message', onPreLocalMsg);
 
   // 证书指纹钉扎：握手响应里核对服务端证书（WBS-R2-B 安全项）
   localWs.on('upgrade', (res) => {
@@ -234,13 +267,21 @@ function dialPipe(clientId) {
 
   function maybeSplice() {
     if (pipe.closed || !relayReady || !localReady || !fingerprintOk) return;
+    clearTimeout(dialTimer);
+    // 卸载建连期监听器，否则 abort() 会先于 splice() 的 close/4xxx 透传触发并硬杀 socket
+    relayWs.off('message', onPreRelayMsg);
+    localWs.off('message', onPreLocalMsg);
+    relayWs.off('error', onPreRelayErr);
+    localWs.off('error', onPreLocalErr);
+    relayWs.off('close', onPreRelayClose);
+    localWs.off('close', onPreLocalClose);
     splice(pipe, clientId, earlyFromRelay, earlyFromLocal);
   }
 
-  relayWs.on('error', () => abort('relay pipe error'));
-  localWs.on('error', () => abort('local ws error'));
-  relayWs.on('close', () => abort('relay pipe closed'));
-  localWs.on('close', () => abort('local ws closed'));
+  relayWs.on('error', onPreRelayErr);
+  localWs.on('error', onPreLocalErr);
+  relayWs.on('close', onPreRelayClose);
+  localWs.on('close', onPreLocalClose);
 }
 
 /** 双向字节拼接：任何帧原样转发，任何一侧关闭 → 管道整体终止。 */
@@ -367,6 +408,7 @@ parent.onMessage(async (msg) => {
   }
   if (msg.type === 'shutdown') {
     state = 'stopped';
+    clearControlTimers();
     if (control) { try { control.terminate(); } catch { /* gone */ } }
     reapAllPipes();
     // 给父进程留出接收最终事件的时间
