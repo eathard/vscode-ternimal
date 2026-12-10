@@ -43,6 +43,7 @@ export type RelayGateState =
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 5000;
+const HANDSHAKE_TIMEOUT_MS = 15_000;
 /** relay close codes that must not be retried (relay/src/protocol.mjs CLOSE).
  * 与 relay 实际关闭码表逐一对齐（R4-C 矩阵 M-03 发现旧表错位：
  * 4003 实为 HOST_OFFLINE（瞬态——插件重启期），4004 实为 BUSY（瞬态），
@@ -73,9 +74,13 @@ export class WebSocketTransport implements TerminalTransport {
   private wsOptions?: Record<string, unknown>;
   private readonly relay?: { subCode: string; token: string };
   private ws: any = null;
+  private connGen = 0;
   private closedByUser = false;
   private reconnectAttempt = 0;
+  private preAuthFailures = 0;
+  private preOpenLanFailures = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   /** Set once the host confirms auth (auth-ok). Gates the pre-auth
    * reconnect cap: a client that never authenticated is failing on
    * credentials/path, and retrying forever hammers the relay — 2026-09-12
@@ -104,6 +109,8 @@ export class WebSocketTransport implements TerminalTransport {
   private e2eeKey: CryptoKey | null = null;
   /** R-M4-B: 加密发送链（Promise 串行，保证 seal 完成顺序 = 发送顺序）。 */
   private e2eeQueue: Promise<void> = Promise.resolve();
+  /** R-M4-B: 解密接收链（Promise 串行，防止大回放与小帧解密乱序）。 */
+  private e2eeInQueue: Promise<void> = Promise.resolve();
 
   constructor(url: string, opts: WebSocketTransportOptions = {}) {
     this.url = url;
@@ -133,8 +140,14 @@ export class WebSocketTransport implements TerminalTransport {
 
   dispose(): void {
     this.closedByUser = true;
-    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    this.connGen++;
+    this.clearHandshakeTimer();
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.ws?.close();
+    this.ws = null;
   }
 
   // ---- session lifecycle ----
@@ -192,10 +205,12 @@ export class WebSocketTransport implements TerminalTransport {
     // never see the new session as fresh.
     const baseline = new Set(this.knownIds);
     return new Promise((resolve, reject) => {
+      let check: (tabs: SessionInfo[]) => void;
       const timer = setTimeout(() => {
+        this.listeners.tabs = this.listeners.tabs.filter((l) => l !== check);
         reject(new Error('createTab: no new session appeared (timeout)'));
       }, REQUEST_TIMEOUT_MS);
-      const check = (tabs: SessionInfo[]) => {
+      check = (tabs: SessionInfo[]) => {
         const fresh = tabs.find((t) => !baseline.has(t.id));
         if (fresh) {
           clearTimeout(timer);
@@ -218,7 +233,11 @@ export class WebSocketTransport implements TerminalTransport {
     // （E2EE 下还逐帧 AES-GCM 封装，纯耗流量）。
     if (this.attachedIds.has(id)) return;
     this.attachedIds.add(id);
-    this.send({ type: 'attach', id });
+    // 未就绪时不入 outbox —— onopen / relayAuthOk 会统一遍历 attachedIds 补发一次，
+    // 避免 outbox + attachedIds 循环发出双份 attach 与双倍回放。
+    if (this.isReadyForTraffic()) {
+      this.send({ type: 'attach', id });
+    }
   }
 
   detach(id: string): void {
@@ -227,12 +246,25 @@ export class WebSocketTransport implements TerminalTransport {
   }
 
   input(id: string, data: string): void {
-    // Dropped while disconnected: PTY state is server-side, replay heals.
+    // 断线/未就绪期间直接丢弃按键，避免积压在 outbox 中重连后盲目注入 PTY。
+    if (!this.isReadyForTraffic()) return;
     this.send({ type: 'input', id, data });
   }
 
   resize(id: string, cols: number, rows: number): void {
+    if (!this.isReadyForTraffic()) return;
     this.send({ type: 'resize', id, cols, rows });
+  }
+
+  private isReadyForTraffic(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN && (!this.relay || this.gateState === 'ready');
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer !== null) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
   }
 
   // ---- B+ 几何所有权流动 ----
@@ -327,20 +359,59 @@ export class WebSocketTransport implements TerminalTransport {
 
   private connect(): void {
     if (this.closedByUser) return;
+    const gen = ++this.connGen;
+    this.clearHandshakeTimer();
+    this.pendingSecure = [];
+    this.e2eeKey = null;
+    this.e2eeQueue = Promise.resolve();
+    this.e2eeInQueue = Promise.resolve();
+    this.relayNonce = '';
+
     if (this.relay) this.setGate('connecting');
+    let ws: any;
     try {
-      this.ws = this.wsOptions
+      ws = this.wsOptions
         ? new this.wsImpl(this.url, this.wsOptions)
         : new this.wsImpl(this.url);
+      this.ws = ws;
     } catch {
       this.scheduleReconnect();
       return;
     }
 
-    this.ws.onopen = () => {
+    let opened = false;
+    // 建连/握手超时看门狗：移动网络切换或半开挂起时 OS TCP 超时可达分钟级，
+    // 主动超时断开触发退避重连，防止界面无限卡在 connecting。
+    this.handshakeTimer = setTimeout(() => {
+      if (gen !== this.connGen || this.closedByUser || this.ws !== ws) return;
+      const done = this.relay ? this.gateState === 'ready' : opened;
+      if (done) return;
+      // 先推进 connGen，使后续异步触发的 ws.onclose 不再重复计数或调度重连
+      this.connGen++;
+      this.ws = null;
+      this.handshakeTimer = null;
+      if (this.relay && !this.everAuthenticated) {
+        this.preAuthFailures++;
+      }
+      try {
+        if (typeof ws.terminate === 'function') ws.terminate();
+        else ws.close();
+      } catch {
+        /* ignore */
+      }
+      this.scheduleReconnect();
+    }, HANDSHAKE_TIMEOUT_MS);
+
+    ws.onopen = () => {
+      if (gen !== this.connGen || this.closedByUser || this.ws !== ws) return;
+      opened = true;
+      this.preOpenLanFailures = 0;
       // 重试计数只在「认证成功」时清零（relay 路径）：join 能连上但认证
       // 失败的循环（旧令牌页）不能靠 onopen 无限洗白重试上限。
-      if (!this.relay) this.reconnectAttempt = 0;
+      if (!this.relay) {
+        this.clearHandshakeTimer();
+        this.reconnectAttempt = 0;
+      }
       this.e2eeKey = null; // 新连接新会话：重连后按新挑战重新派生
       if (this.relay) {
         // R-M4-A: 只发 join；认证改挑战应答——收到 auth-challenge 后回
@@ -359,11 +430,14 @@ export class WebSocketTransport implements TerminalTransport {
       }
     };
 
-    this.ws.onmessage = (ev: MessageEvent) => {
-      this.handleMessage(String(ev.data));
+    ws.onmessage = (ev: MessageEvent) => {
+      if (gen !== this.connGen || this.closedByUser || this.ws !== ws) return;
+      this.handleMessage(String(ev.data), gen);
     };
 
-    this.ws.onclose = (arg0?: any) => {
+    ws.onclose = (arg0?: any) => {
+      if (gen !== this.connGen) return;
+      this.clearHandshakeTimer();
       // Close-code shapes differ: browser CloseEvent vs `ws` package
       // (code, reason) callback args. Normalize.
       const code = typeof arg0 === 'number' ? arg0 : Number(arg0?.code ?? 1006);
@@ -379,11 +453,35 @@ export class WebSocketTransport implements TerminalTransport {
           this.setGate(fatal, `close ${code}`);
           return;
         }
+        // HOST_OFFLINE (4003) / BUSY (4004) / PENDING_TIMEOUT (4005) 是中继侧
+        // 宿主机暂不在线语义，不应触发认证失败上限而误判为 denied。
+        if (!this.everAuthenticated && code !== 4003 && code !== 4004 && code !== 4005) {
+          this.preAuthFailures++;
+        }
+      } else if (!opened) {
+        this.preOpenLanFailures++;
+        if (
+          this.preOpenLanFailures >= 2 &&
+          typeof window !== 'undefined' &&
+          typeof fetch === 'function'
+        ) {
+          void fetch('/health', { cache: 'no-store' })
+            .then(async (r) => {
+              if (this.closedByUser || gen !== this.connGen) return;
+              if (r.ok && (await r.text()).trim() === 'ok') {
+                // 服务器在线但 /ws 握手持续失败 → cookie 已失效（如宿主重启），回登录页
+                window.location.href = '/login';
+              }
+            })
+            .catch(() => {
+              /* 宿主机暂不可达，保持退避重连 */
+            });
+        }
       }
       this.scheduleReconnect();
     };
 
-    this.ws.onerror = () => {
+    ws.onerror = () => {
       /* onclose follows; reconnect handled there */
     };
   }
@@ -393,11 +491,9 @@ export class WebSocketTransport implements TerminalTransport {
     // P0：denied/revoked 是终态判定（错令牌/被锁/被吊销）——重试只会给
     // 宿主的共享鉴权锁定窗续期（2026-09-13 循环事故的完整闭环）。
     if (this.relay && (this.gateState === 'denied' || this.gateState === 'revoked')) return;
-    if (this.relay && !this.everAuthenticated && this.reconnectAttempt >= 8) {
-      // Pre-auth storm cap (relay mode): every attempt failed before the
-      // host confirmed auth — stale credentials or a wedged path. Stop and
-      // surface; the operator gets a fresh link instead of the client
-      // locking the shared relay-auth window for everyone.
+    if (this.relay && !this.everAuthenticated && this.preAuthFailures >= 8) {
+      // Pre-auth storm cap (relay mode): repeated non-offline failures before
+      // the host confirmed auth — stale credentials or a wedged path.
       this.setGate('denied', 'auth retry cap');
       return;
     }
@@ -412,8 +508,8 @@ export class WebSocketTransport implements TerminalTransport {
 
   /** R-M4-A 挑战应答：HMAC-SHA256(token, nonce) → {auth-response, mac}。
    * crypto.subtle 需要安全上下文（https 或 localhost）。 */
-  private async answerChallenge(nonce: string): Promise<void> {
-    if (!nonce) return;
+  private async answerChallenge(nonce: string, gen: number): Promise<void> {
+    if (!nonce || gen !== this.connGen) return;
     const subtle = globalThis.crypto?.subtle;
     if (!subtle) {
       // 非安全上下文（例如 http 公网中继）无法完成挑战应答
@@ -430,7 +526,9 @@ export class WebSocketTransport implements TerminalTransport {
         false,
         ['sign']
       );
+      if (this.closedByUser || gen !== this.connGen) return;
       const sig = await subtle.sign('HMAC', key, enc.encode(nonce));
+      if (this.closedByUser || gen !== this.connGen) return;
       const mac = Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, '0')).join('');
       this.relayNonce = nonce; // R-M4-B: 留作 HKDF salt
       // enc 由 host 决定；caps = 客户端能力宣告（wire-compat 协商通道）
@@ -453,10 +551,12 @@ export class WebSocketTransport implements TerminalTransport {
    * 在密钥生效前发送，天然明文。 */
   private sendRaw(raw: string, control = false): void {
     if (this.e2eeKey) {
+      const key = this.e2eeKey;
+      const gen = this.connGen;
       this.e2eeQueue = this.e2eeQueue
         .then(async () => {
-          if (!this.e2eeKey || this.ws?.readyState !== WebSocket.OPEN) return;
-          this.ws.send(await sealFrame(this.e2eeKey, raw));
+          if (this.closedByUser || gen !== this.connGen || this.ws?.readyState !== WebSocket.OPEN) return;
+          this.ws.send(await sealFrame(key, raw));
         })
         .catch(() => {
           /* 重连/断开自愈 */
@@ -477,8 +577,10 @@ export class WebSocketTransport implements TerminalTransport {
 
   /** R-M3 relay mode ready 路径（R-M4-B: 密钥激活后走加密出站）。 */
   private relayAuthOk(): void {
+    this.clearHandshakeTimer();
     this.everAuthenticated = true;
     this.reconnectAttempt = 0; // 认证成功才洗白重试上限（与 onopen 的 relay 分支配套）
+    this.preAuthFailures = 0;
     this.setGate('ready');
     if (this.outbox.length) {
       const queued = this.outbox.splice(0);
@@ -490,21 +592,25 @@ export class WebSocketTransport implements TerminalTransport {
   }
 
   /** R-M4-B：auth-ok{enc:1} → 本地派生会话密钥再放行业务流。 */
-  private async activateE2EE(): Promise<void> {
+  private async activateE2EE(gen: number): Promise<void> {
     try {
-      this.e2eeKey = await deriveSessionKey(this.relay!.token, this.relayNonce);
+      const key = await deriveSessionKey(this.relay!.token, this.relayNonce);
+      if (this.closedByUser || gen !== this.connGen) return;
+      this.e2eeKey = key;
       // P2：冲洗密钥派生期间缓冲的 secure 帧（见 handleMessage case）。
       const queued = this.pendingSecure.splice(0);
-      for (const fr of queued) this.handleMessage(fr);
+      for (const fr of queued) this.handleMessage(fr, gen);
       this.relayAuthOk();
     } catch (err) {
+      if (this.closedByUser || gen !== this.connGen) return;
       console.warn('[Ternimal] E2EE key derivation failed:', err);
       this.setGate('denied', 'E2EE key derivation failed');
       this.dispose();
     }
   }
 
-  private handleMessage(raw: string): void {
+  private handleMessage(raw: string, gen: number): void {
+    if (this.closedByUser || gen !== this.connGen) return;
     let msg: any;
     try {
       msg = JSON.parse(raw);
@@ -534,28 +640,30 @@ export class WebSocketTransport implements TerminalTransport {
       }
       case 'secure': {
         // R-M4-B: 解封后按普通业务帧分发（嵌套 secure 解封必败 → 丢弃）。
-        // P2：auth-ok{enc:1} 与客户端 HKDF 完成之间到达的 secure 帧曾
-        // 被静默丢弃（服务端 auth-ok 后立刻推 tabs，竞态必输）——缓冲
-        // 到密钥就绪后按序冲洗。
-        if (!this.e2eeKey) {
+        // P2：auth-ok{enc:1} 与客户端 HKDF 完成之间到达的 secure 帧缓冲至密钥就绪；
+        // 串行经 e2eeInQueue 解封，保证大回放与紧随其后的实时帧绝不乱序。
+        const key = this.e2eeKey;
+        if (!key) {
           this.pendingSecure.push(raw);
           if (this.pendingSecure.length > 200) this.pendingSecure.shift(); // 有界
           return;
         }
-        if (this.e2eeKey) {
-          void openFrame(this.e2eeKey, raw)
-            .then((inner) => {
-              if (inner !== null) this.handleMessage(inner);
-            })
-            .catch(() => {
-              /* 单帧损坏：忽略，连接层错误由服务端裁决 */
-            });
-        }
+        this.e2eeInQueue = this.e2eeInQueue
+          .then(async () => {
+            if (this.closedByUser || gen !== this.connGen) return;
+            const inner = await openFrame(key, raw);
+            if (inner !== null && !this.closedByUser && gen === this.connGen) {
+              this.handleMessage(inner, gen);
+            }
+          })
+          .catch(() => {
+            /* 单帧损坏：忽略，连接层错误由服务端裁决 */
+          });
         break;
       }
       case 'auth-challenge': {
         // R-M4-A: HMAC-SHA256(token, nonce)（WebCrypto，浏览器与 Node 同码）。
-        if (this.relay) void this.answerChallenge(String(msg.nonce ?? ''));
+        if (this.relay) void this.answerChallenge(String(msg.nonce ?? ''), gen);
         break;
       }
       case 'auth-ok': {
@@ -566,7 +674,7 @@ export class WebSocketTransport implements TerminalTransport {
         // R-M3 relay mode: gate open. The host pushes a tabs snapshot right
         // after; re-attach followed sessions (replay via `attached`).
         if (this.relay) {
-          if (msg.enc === 1) void this.activateE2EE();
+          if (msg.enc === 1) void this.activateE2EE(gen);
           else this.relayAuthOk();
         }
         break;
