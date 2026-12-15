@@ -80,29 +80,41 @@ export class PtyManager extends EventEmitter {
 
   kill(id: string): void {
     const ptyProcess = this.instances.get(id);
-    if (ptyProcess) {
-      // Windows conpty can hang on kill - use a timeout
-      if (process.platform === 'win32') {
-        const timeout = setTimeout(() => {
-          // P3（注释纠正）：超时后重试一次同信号 kill——node-pty 无更强
-          // 的强制手段；若仍失败则只能等进程随应用退出被回收。
-          try {
-            ptyProcess.kill();
-          } catch {
-            /* already dead */
-          }
-        }, 5000);
+    if (!ptyProcess) return;
+    // Windows conpty can hang on kill - use a timeout
+    if (process.platform === 'win32') {
+      // P3：超时后重试一次同信号 kill——node-pty 无更强的强制手段；若仍失败
+      // 则只能等进程随应用退出被回收。计时器必须活在首次 kill() 返回之后并
+      // 在真正退出时取消——此前无条件 clearTimeout 让重试路径成了死代码。
+      let exited = false;
+      let retry: NodeJS.Timeout | null = null;
+      const sub = ptyProcess.onExit(() => {
+        exited = true;
+        if (retry) clearTimeout(retry);
+        sub.dispose();
+      });
+      retry = setTimeout(() => {
+        if (exited) return;
         try {
           ptyProcess.kill();
-          clearTimeout(timeout);
         } catch {
-          // Process may already be dead
+          /* already dead */
         }
-      } else {
+      }, 5000);
+      retry.unref?.();
+      try {
         ptyProcess.kill();
+      } catch {
+        // Process may already be dead; the retry timer is a harmless no-op.
       }
-      this.instances.delete(id);
+    } else {
+      try {
+        ptyProcess.kill();
+      } catch {
+        // Process may already be dead
+      }
     }
+    this.instances.delete(id);
   }
 
   killAll(): void {
