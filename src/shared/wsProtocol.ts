@@ -224,9 +224,10 @@ export function fitReplayToBudget(
 ): string {
   let fitted = replay;
   while (fitted.length > 0 && estimateSealedWireBytes(serialize(fitted)) > budgetBytes) {
-    // cut 至少 1：len≤3 时 floor(0.75×len) 可能为 0，slice(0) 返回自身
-    // 会死循环（单测抓出）——保证每轮严格变短才是收敛的前提。
-    const cut = Math.max(1, Math.min(Math.floor(fitted.length * 0.75), fitted.length - 1));
+    // 每轮从头部砍掉至少 25%（并在其后第一个换行处对齐，保留最新输出）。
+    // 注意 cut 是「去掉的头部长度」：旧值 0.75×len 会一次丢弃 75% 输出，
+    // 轻微超预算也只剩四分之一。
+    const cut = Math.max(1, Math.min(Math.floor(fitted.length * 0.25), fitted.length - 1));
     const nl = fitted.indexOf('\n', cut);
     fitted = nl === -1 ? fitted.slice(cut) : fitted.slice(nl + 1);
   }

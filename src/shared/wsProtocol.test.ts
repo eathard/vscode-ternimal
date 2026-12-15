@@ -108,6 +108,22 @@ describe('fitReplayToBudget (relay pipe frame cap)', () => {
     expect(out.length).toBeGreaterThan(0);
   });
 
+  it('轻微超出预算时只裁掉必要的头部，而不是一次丢掉 75%', () => {
+    // 52B/行 × 16000 ≈ 832KB 明文：密封估算 ≈1.1MB > 900KB 预算，必然触发裁剪。
+    // 旧实现每轮砍 75%，这里应只损失约 25%（至少保留 60%）。
+    const lines = Array.from(
+      { length: 16_000 },
+      (_, i) => `l${String(i).padStart(5, '0')} ${'x'.repeat(44)}\n`,
+    );
+    const input = lines.join('');
+    expect(estimateSealedWireBytes(serialize(input))).toBeGreaterThan(budget);
+    const out = fitReplayToBudget(input, serialize, budget);
+    expect(estimateSealedWireBytes(serialize(out))).toBeLessThanOrEqual(budget);
+    expect(out.length).toBeGreaterThanOrEqual(input.length * 0.6);
+    expect(out.startsWith('l')).toBe(true); // 行首对齐
+    expect(out.endsWith(lines[lines.length - 1])).toBe(true); // 最新内容完整
+  });
+
   it('零预算/空回放/极短回放不死循环（len≤3 时 cut 下限修复前死循环）', () => {
     expect(fitReplayToBudget('', serialize, budget)).toBe('');
     for (const tiny of ['a', 'ab', 'abc']) {
