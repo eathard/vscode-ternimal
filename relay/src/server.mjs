@@ -244,6 +244,8 @@ export class RelayServer {
   killChannelsOfMaster(entry, why) {
     for (const ch of this.store.channels.values()) {
       if (ch.masterEntry !== entry) continue;
+      // 解除挂接：一次收割后 sweep 不应每周期重复执行/刷日志。
+      ch.masterEntry = null;
       for (const pipe of [...ch.pipes]) pipe.kill(why);
       for (const pending of [...ch.pending.values()]) {
         clearTimeout(pending.timer);
@@ -410,7 +412,9 @@ export class RelayServer {
       return null;
     }
     const sc = this.store.findSubCode(msg.subCode);
-    if (!sc) { this.authFail(ws, ip, msg.subCode, CLOSE.BAD_CODE); return null; }
+    // 限速 key 用摘要而非原始输入：攻击者可把 subCode 填到 maxPayload
+    // 大小，原始串作为 Map key 会让限速表内存膨胀（10k×1MB）。
+    if (!sc) { this.authFail(ws, ip, sha256Hex(msg.subCode), CLOSE.BAD_CODE); return null; }
     if (sc.revoked) { this.errorThenClose(ws, CLOSE.SUBCODE_REVOKED, 'revoked'); return null; }
     if (sc.expiresAt && sc.expiresAt <= Date.now()) { this.errorThenClose(ws, CLOSE.SUBCODE_EXPIRED, 'expired'); return null; }
     const ch = this.store.getChannel(sc.channelId);
