@@ -54,15 +54,22 @@ export class MemoryStore {
    */
   issueSubCode(channelId, opts = {}) {
     const ch = this.getOrCreateChannel(channelId);
-    const ttl = Math.min(168, Math.max(1, opts.ttlHours ?? 6));
+    // 非数值 TTL（恶意/误传）不得变成 NaN：NaN 的 expiresAt 在 join/GC
+    // 判断中均为假 → 子码永不过期。非法值回退默认 6h；数值夹紧到 1h–7d。
+    let ttl = 6;
+    if (opts.ttlHours !== undefined && opts.ttlHours !== null && opts.ttlHours !== '') {
+      const n = Number(opts.ttlHours);
+      if (Number.isFinite(n)) ttl = Math.min(168, Math.max(1, n));
+    }
+    const now = Date.now();
     const id = `sc${++subSeq}`;
     const rec = {
       id,
       code: newSubCode(),
       channelId,
       label: typeof opts.label === 'string' ? opts.label.slice(0, 64) : '',
-      createdAt: Date.now(),
-      expiresAt: Date.now() + ttl * 3600_000,
+      createdAt: now,
+      expiresAt: now + ttl * 3600_000,
       revoked: false,
       revokedAt: null,
       stats: { bytes: 0, joins: 0 },
