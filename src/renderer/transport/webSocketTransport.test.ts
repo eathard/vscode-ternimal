@@ -122,6 +122,27 @@ describe('WebSocketTransport connection stability regressions', () => {
     tp.dispose();
   });
 
+  it('relay pre-open network failures do not hit the pre-auth retry cap', async () => {
+    const tp = new WebSocketTransport('wss://localhost/join', {
+      wsImpl: FakeWs,
+      relay: { subCode: 'tsub_v1_test', token: 'tok-32-chars-minimum-xxxxxxxxxxx' },
+    });
+
+    // Backoff sequence: 1s,2s,4s,8s,16s then 30s cap.
+    const delays = [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000, 30000];
+    for (let i = 0; i < 10; i++) {
+      const ws = FakeWs.instances[FakeWs.instances.length - 1];
+      ws.close(1006); // never opened: offline / DNS / TLS failure
+      expect(tp.relayGate).toBe('connecting');
+      await vi.advanceTimersByTimeAsync(delays[i]);
+    }
+
+    expect(FakeWs.instances.length).toBeGreaterThanOrEqual(10);
+    expect(tp.relayGate).toBe('connecting');
+    expect((tp as unknown as { preAuthFailures: number }).preAuthFailures).toBe(0);
+    tp.dispose();
+  });
+
   it('stale async activateE2EE from dropped connection does not poison new connection', async () => {
     const token = 'tok-32-chars-minimum-xxxxxxxxxxx';
     const tp = new WebSocketTransport('wss://localhost/join', {

@@ -454,8 +454,16 @@ export class WebSocketTransport implements TerminalTransport {
           return;
         }
         // HOST_OFFLINE (4003) / BUSY (4004) / PENDING_TIMEOUT (4005) 是中继侧
-        // 宿主机暂不在线语义，不应触发认证失败上限而误判为 denied。
-        if (!this.everAuthenticated && code !== 4003 && code !== 4004 && code !== 4005) {
+        // 宿主机暂不在线语义，不应触发认证失败上限而误判为 denied；同样，
+        // 从未 open 的关闭（离线/DNS/TLS 失败，opened=false）是网络问题，
+        // 计入会把「手机离线两分钟」永久判成凭据被拒且停止重连。
+        if (
+          opened &&
+          !this.everAuthenticated &&
+          code !== 4003 &&
+          code !== 4004 &&
+          code !== 4005
+        ) {
           this.preAuthFailures++;
         }
       } else if (!opened) {
