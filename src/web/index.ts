@@ -55,6 +55,7 @@ async function boot(root: HTMLElement): Promise<void> {
   let everReady = false;
 
   let currentTransport: WebSocketTransport | null = null;
+  let mountedTransport: WebSocketTransport | null = null;
   const startWith = (creds: RelayCreds): void => {
     // P0：换凭据重试前掐掉旧 transport——否则旧连接的 denied/关闭事件
     // 会继续打到 gate，把用户正在输入的新凭据卡片顶掉。
@@ -66,7 +67,17 @@ async function boot(root: HTMLElement): Promise<void> {
       switch (state) {
         case 'ready':
           gate.hide();
-          if (!app) app = mountApp(root);
+          if (!app) {
+            app = mountApp(root);
+            mountedTransport = transport;
+          } else if (mountedTransport !== transport) {
+            // Credential retry after denied/revoked: the old socket was
+            // disposed; rebind the mounted UI to the new transport or it
+            // stays frozen on dead listeners.
+            mountedTransport = transport;
+            app.rebindTransport();
+            rebindAutoAdapt?.();
+          }
           everReady = true;
           break;
         case 'denied':
@@ -100,6 +111,9 @@ async function boot(root: HTMLElement): Promise<void> {
   }
 }
 
+/** Rebind hook for wireAutoAdapt, reassigned when mountApp runs. */
+let rebindAutoAdapt: (() => void) | null = null;
+
 function mountApp(root: HTMLElement): TerminalApp {
   try {
     const app = new TerminalApp(root);
@@ -113,7 +127,7 @@ function mountApp(root: HTMLElement): TerminalApp {
     // B+ 所有权流动：页面可见+聚焦时自动申请当前活跃标签的几何所有权
     // （服务端规则：桌面未聚焦才放行；5s 防乒乓；chip=force）。
     // 失焦/隐藏 → 释放，桌面回到原生尺寸。
-    wireAutoAdapt(app);
+    rebindAutoAdapt = wireAutoAdapt(app);
     return app;
   } catch (err) {
     console.error('[Ternimal/Web] Failed to create TerminalApp:', err);
@@ -126,11 +140,14 @@ function mountApp(root: HTMLElement): TerminalApp {
   }
 }
 
-/** B+：web 端自动接管/释放（注意力 = 页面可见且聚焦 + 活跃标签）。 */
-function wireAutoAdapt(app: TerminalApp): void {
-  const transport = getTransport() as WebSocketTransport;
-  if (!transport.claimGeometry || !transport.releaseGeometry) return;
+/** B+：web 端自动接管/释放（注意力 = 页面可见且聚焦 + 活跃标签）。
+ *  返回重绑函数：中继凭据重试换新 transport 后由 boot 调用（旧 socket 已废弃）。 */
+function wireAutoAdapt(app: TerminalApp): () => void {
   let claimedId: string | null = null;
+  let unsubs: Array<() => void> = [];
+
+  // Resolve dynamically: a relay credential retry replaces the singleton.
+  const transport = (): WebSocketTransport => getTransport() as WebSocketTransport;
 
   const attentive = (): boolean =>
     document.visibilityState === 'visible' && document.hasFocus();
@@ -138,17 +155,37 @@ function wireAutoAdapt(app: TerminalApp): void {
   const claimActive = (): void => {
     if (!attentive()) return;
     const id = app.getActiveTabId();
-    if (id) transport.claimGeometry?.(id); // 非 force：服务端裁定
+    if (id) transport().claimGeometry?.(id); // 非 force：服务端裁定
   };
   const releaseClaimed = (): void => {
-    if (claimedId) transport.releaseGeometry?.(claimedId);
+    if (claimedId) transport().releaseGeometry?.(claimedId);
   };
 
-  // 服务端广播维护 claimedId（own 才算持有；被拒/被夺回即清）
-  transport.onGeoOwnership?.((e) => {
-    if (e.owner === transport.geoClientId) claimedId = e.id;
-    else if (e.id === claimedId) claimedId = null;
-  });
+  /** 服务端广播维护 claimedId（own 才算持有；被拒/被夺回即清）。 */
+  const bind = (): void => {
+    unsubs.forEach((u) => u());
+    unsubs = [];
+    claimedId = null;
+    const t = transport();
+    if (!t.claimGeometry || !t.releaseGeometry) return;
+    const offGeo = t.onGeoOwnership?.((e) => {
+      if (e.owner === t.geoClientId) claimedId = e.id;
+      else if (e.id === claimedId) claimedId = null;
+    });
+    if (offGeo) unsubs.push(offGeo);
+    // P1：重连后所有权状态失步自愈——断线时服务端 dropClient 并广播
+    // owner=local，但重连客户端错过该广播，chip/所有权停留 stale-true。
+    // 每次认证就绪（ready）先清空本地所有权认知，再对当前活跃标签重新
+    // 申请（服务端 claim 幂等）。
+    unsubs.push(
+      t.onRelayState((state) => {
+        if (state !== 'ready') return;
+        claimedId = null;
+        claimActive();
+      })
+    );
+  };
+  bind();
 
   window.addEventListener('focus', claimActive);
   document.addEventListener('visibilitychange', () => {
@@ -166,7 +203,7 @@ function wireAutoAdapt(app: TerminalApp): void {
   const poll = (): void => {
     const id = app.getActiveTabId();
     if (id && !app.isGeometryOwner(id)) {
-      if (attentive()) transport.claimGeometry?.(id);
+      if (attentive()) transport().claimGeometry?.(id);
       pollDelay = Math.min(pollDelay * 2, 30_000); // 未成为持有者 → 退避加倍
     } else {
       pollDelay = 3_000; // 已持有（或无活跃标签）→ 复位
@@ -186,15 +223,13 @@ function wireAutoAdapt(app: TerminalApp): void {
     claimedId = null;
     claimActive();
   };
-  // P1：重连后所有权状态失步自愈——断线时服务端 dropClient 并广播
-  // owner=local，但重连客户端错过该广播，chip/所有权停留 stale-true。
-  // 每次认证就绪（ready）先清空本地所有权认知，再对当前活跃标签重新
-  // 申请（服务端 claim 幂等）。
-  transport.onRelayState((state) => {
-    if (state !== 'ready') return;
+
+  return () => {
     claimedId = null;
+    bind();
+    resetBackoff();
     claimActive();
-  });
+  };
 }
 
 /**

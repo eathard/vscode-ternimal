@@ -34,6 +34,8 @@ export class TerminalApp {
   private searchBar: SearchBar;
   private themeManager: ThemeManager;
   private terminalContainer: HTMLElement;
+  /** Unsubscribers for transport-driven subscriptions (rebindable). */
+  private transportUnsubs: Array<() => void> = [];
 
   // Soft-keyboard modifier state (web only; local window never sets it).
   // One-shot semantics: the next single-char keystroke consumes it.
@@ -42,8 +44,6 @@ export class TerminalApp {
   onPendingModsChange: (() => void) | null = null;
 
   constructor(root: HTMLElement) {
-    const transport = getTransport();
-
     // Soft-keyboard input transform: map the next keystroke under the
     // pending Ctrl/Alt/Shift combo into terminal bytes (identity locally
     // — nothing ever sets pendingMods there).
@@ -76,36 +76,6 @@ export class TerminalApp {
       this.tabBar.addTrailingButton('⚙', t(locale, 'settings.gear'), () => openRelaySettings());
     }
 
-    // Web transport: attach-carried replay fills a freshly rendered tab
-    // (first activation / browser refresh). Local IPC is unaffected.
-    // P2：重连后的 re-attach 不再丢增量——旧逻辑对已输出的标签页整段
-    // 丢弃回放，断线期间桌面端跑的命令在手机上永远缺失。改为：重连
-    // re-attach 时重置终端并以环形缓冲全量重写（滚动历史超出环深的
-    // 部分丢失，换取内容一致性；环深 256KB 通常覆盖整个会话）。
-    transport.onAttached((p) => {
-      const tab = this.tabs.get(p.id);
-      if (!tab) return;
-      if (!tab.hasOutput && p.replay) {
-        tab.write(p.replay);
-      } else if (p.replay && this.reconnectHeal.has(p.id)) {
-        this.reconnectHeal.delete(p.id);
-        tab.reset();
-        tab.write(p.replay);
-      }
-    });
-    // P2：重连就绪 → 标记全部现存标签页待补齐（re-attach 时全量重写）。
-    const wsT = transport as WebSocketTransport;
-    if (typeof wsT.onRelayState === 'function') {
-      let wasReady = false;
-      wsT.onRelayState((state) => {
-        if (state === 'ready') {
-          if (wasReady) for (const id of this.tabs.keys()) this.reconnectHeal.add(id);
-          wasReady = true;
-        } else if (state !== 'connecting') {
-          wasReady = false; // denied/revoked 终态：无需补齐
-        }
-      });
-    }
     this.tabBar.onNewTab = () => {
       this.newTab().catch((err) => console.error('[Ternimal] newTab failed:', err));
     };
@@ -129,18 +99,10 @@ export class TerminalApp {
     // Keyboard shortcuts
     document.addEventListener('keydown', (e) => this.handleKeyDown(e));
 
-    // Server-driven tab list keeps the local tab bar honest (M2: changes
-    // made by remote clients surface here too).
-    transport.onTabsChange((tabs) => this.reconcileTabs(tabs));
-
-    // B+ 几何所有权流动：
-    //  - web 端：服务端广播 owner（'local' | 自己 | 其他）→ 切换本端
-    //    原生/跟随渲染（尺寸变化经由 tabs 广播走 applyFollowGeometry）。
-    //  - Electron 端：owner!=='local' 时本地转为跟随（固定网格），
-    //    owner==='local' 恢复原生 fit+resize。
-    if (transport.onGeoOwnership) {
-      transport.onGeoOwnership((e) => this.applyServerGeometry(e.id, e.owner));
-    }
+    // Transport-driven subscriptions (replay, tabs, ownership). Rebindable so
+    // a relay credential retry can swap in a fresh transport without leaving
+    // the UI wired to a disposed socket.
+    this.bindTransport();
 
     // Electron 窗口：聚焦态上报（服务端据此放行手机端自动接管申请，
     // 聚焦即夺回）。web 端无此通道 —— 手机端的「注意力」就是页面可见+聚焦。
@@ -154,12 +116,96 @@ export class TerminalApp {
       window.addEventListener('beforeunload', () => api.geoFocus?.(false));
     }
     // Electron 端 geo 广播不经 transport（无 ws）——IPC 直连。
-    if (api?.onGeoOwnership && !transport.onGeoOwnership) {
+    if (api?.onGeoOwnership && !getTransport().onGeoOwnership) {
       api.onGeoOwnership((e) => this.applyServerGeometry(e.id, e.owner));
     }
 
     // Restore existing sessions, or create the initial tab on first boot.
     this.init().catch((err) => console.error('[Ternimal] init failed:', err));
+  }
+
+  /** (Re)wire transport-driven subscriptions to the current singleton. */
+  private bindTransport(): void {
+    for (const unsub of this.transportUnsubs) {
+      try {
+        unsub();
+      } catch {
+        /* old transport already disposed */
+      }
+    }
+    this.transportUnsubs = [];
+    const transport = getTransport();
+
+    // Web transport: attach-carried replay fills a freshly rendered tab
+    // (first activation / browser refresh). Local IPC is unaffected.
+    // P2：重连后的 re-attach 不再丢增量——旧逻辑对已输出的标签页整段
+    // 丢弃回放，断线期间桌面端跑的命令在手机上永远缺失。改为：重连
+    // re-attach 时重置终端并以环形缓冲全量重写（滚动历史超出环深的
+    // 部分丢失，换取内容一致性；环深 256KB 通常覆盖整个会话）。
+    this.transportUnsubs.push(
+      transport.onAttached((p) => {
+        const tab = this.tabs.get(p.id);
+        if (!tab) return;
+        if (!tab.hasOutput && p.replay) {
+          tab.write(p.replay);
+        } else if (p.replay && this.reconnectHeal.has(p.id)) {
+          this.reconnectHeal.delete(p.id);
+          tab.reset();
+          tab.write(p.replay);
+        }
+      })
+    );
+    // P2：重连就绪 → 标记全部现存标签页待补齐（re-attach 时全量重写）。
+    const wsT = transport as WebSocketTransport;
+    if (typeof wsT.onRelayState === 'function') {
+      let wasReady = false;
+      this.transportUnsubs.push(
+        wsT.onRelayState((state) => {
+          if (state === 'ready') {
+            if (wasReady) for (const id of this.tabs.keys()) this.reconnectHeal.add(id);
+            wasReady = true;
+          } else if (state !== 'connecting') {
+            wasReady = false; // denied/revoked 终态：无需补齐
+          }
+        })
+      );
+    }
+    // Server-driven tab list keeps the local tab bar honest (M2: changes
+    // made by remote clients surface here too).
+    this.transportUnsubs.push(transport.onTabsChange((tabs) => this.reconcileTabs(tabs)));
+    // B+ 几何所有权流动：
+    //  - web 端：服务端广播 owner（'local' | 自己 | 其他）→ 切换本端
+    //    原生/跟随渲染（尺寸变化经由 tabs 广播走 applyFollowGeometry）。
+    //  - Electron 端：owner!=='local' 时本地转为跟随（固定网格），
+    //    owner==='local' 恢复原生 fit+resize。
+    if (transport.onGeoOwnership) {
+      this.transportUnsubs.push(
+        transport.onGeoOwnership((e) => this.applyServerGeometry(e.id, e.owner))
+      );
+    }
+  }
+
+  /**
+   * Web relay retry: the gate obtained fresh credentials and created a new
+   * transport (the old socket was disposed). Tabs bound to the old transport
+   * are torn down; init() restores server truth over the new one.
+   */
+  rebindTransport(): void {
+    for (const id of Array.from(this.tabs.keys())) {
+      const tab = this.tabs.get(id);
+      if (!tab) continue;
+      tab.dispose();
+      this.tabBar.removeTab(id);
+    }
+    this.tabs.clear();
+    this.createdHere.clear();
+    this.reconnectHeal.clear();
+    this.lastTabs = null;
+    this.activeTabId = null;
+    this.searchBar.reset();
+    this.clearPendingMods();
+    this.bindTransport();
+    this.init().catch((err) => console.error('[Ternimal] re-init failed:', err));
   }
 
   private async init(): Promise<void> {
@@ -308,10 +354,9 @@ export class TerminalApp {
   }
 
   /** B+：活跃标签变化回调（web 自动接管在新标签上重新申请所有权）。 */
-  
+  onTabActivated: ((id: string) => void) | null = null;
   /** P2：待补齐输出的会话（重连 re-attach 时全量重写回放）。 */
   private readonly reconnectHeal = new Set<string>();
-onTabActivated: ((id: string) => void) | null = null;
 
   switchTab(id: string): void {
     if (!this.tabs.has(id)) return;

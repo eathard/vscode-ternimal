@@ -78,6 +78,13 @@ export class SearchBar {
     return this.visible;
   }
 
+  /** Hide and drop the wrapper reference (used when tabs are torn down). */
+  reset(): void {
+    this.visible = false;
+    this.wrapper = null;
+    this.container.classList.add('hidden');
+  }
+
   toggle(wrapper: XtermWrapper): void {
     if (this.visible) {
       this.hide();
