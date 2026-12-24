@@ -34,6 +34,7 @@ if (!gotLock) {
   process.exit(0);
 } else {
   app.on('second-instance', () => {
+    if (!app.isReady() || !registry || shuttingDown || process.env.TERNIMAL_HEADLESS_TEST) return;
     // 托盘驻留（窗口已关，mainWindow=null）时再点图标 = 重建窗口；
     // createWindow 幂等：已有窗口则 show+focus。restore 覆盖最小化场景。
     createWindow();
@@ -93,7 +94,10 @@ function createWindow(): void {
     return { action: 'deny' };
   });
   mainWindow.webContents.on('will-navigate', (e, url) => {
-    if (!url.startsWith('file://')) { e.preventDefault(); void shell.openExternal(url); }
+    if (!url.startsWith('file://')) {
+      e.preventDefault();
+      if (/^https?:\/\//.test(url)) void shell.openExternal(url);
+    }
   });
 
   // Load the renderer — its init() restores tabs + scrollback from the
@@ -242,6 +246,7 @@ async function startRemoteServer(portOverride?: number): Promise<void> {
       identity: INSTANCE,
       locale: detectLocale(process.env.TERNIMAL_LOCALE ?? app.getLocale()),
       getPort: () => remoteServer?.getPort() ?? port,
+      getHost: () => host,
       certFingerprint: tls.fingerprint,
       showWindow: createWindow,
       shutdown,

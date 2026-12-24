@@ -56,4 +56,16 @@ describe('ensureCertificate', () => {
     const parsed = new crypto.X509Certificate(renewed.cert);
     expect(Date.parse(parsed.validTo) - Date.now()).toBeGreaterThan(300 * 86_400_000);
   });
+
+  it('rejects non-.pem or missing custom certPath without overwriting it', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ternimal-cert-custom-'));
+    const crt = path.join(dir, 'server.crt');
+    fs.writeFileSync(crt, 'USER-CERT-DO-NOT-OVERWRITE');
+    await expect(ensureCertificate(dir, crt)).rejects.toThrow(/\.pem/);
+    expect(fs.readFileSync(crt, 'utf8')).toBe('USER-CERT-DO-NOT-OVERWRITE');
+
+    const missing = path.join(dir, 'missing.pem');
+    await expect(ensureCertificate(dir, missing)).rejects.toThrow();
+    expect(fs.existsSync(missing)).toBe(false);
+  });
 });

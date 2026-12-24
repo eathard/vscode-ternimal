@@ -31,7 +31,21 @@ export async function ensureCertificate(certDir: string, certPathOverride?: stri
     ? certPathOverride.replace(/\.pem$/, '.key.pem')
     : path.join(dir, KEY_FILENAME);
 
-  if (certPathOverride || (fs.existsSync(certFile) && fs.existsSync(keyFile))) {
+  if (certPathOverride) {
+    if (keyFile === certFile) {
+      throw new Error(
+        `Custom certPath "${certPathOverride}" must end with .pem so a separate .key.pem path can be derived`
+      );
+    }
+    const cert = fs.readFileSync(certFile, 'utf8');
+    const key = fs.readFileSync(keyFile, 'utf8');
+    if (!cert.includes('CERTIFICATE') || !key.includes('PRIVATE KEY')) {
+      throw new Error(`Invalid custom TLS certificate or key at "${certPathOverride}"`);
+    }
+    return { cert, key, fingerprint: fingerprintPem(cert), generated: false };
+  }
+
+  if (fs.existsSync(certFile) && fs.existsSync(keyFile)) {
     try {
       const cert = fs.readFileSync(certFile, 'utf8');
       const key = fs.readFileSync(keyFile, 'utf8');
@@ -39,19 +53,17 @@ export async function ensureCertificate(certDir: string, certPathOverride?: stri
       // 自愈。直接用 X509Certificate 读取 ASN.1 validTo，过期或 7 天内
       // 到期即触发重签（旧正则 /Not After/ 在标准 PEM 上永远匹配不到）。
       let expired = false;
-      if (!certPathOverride) {
-        try {
-          const x509 = new crypto.X509Certificate(cert);
-          const notAfter = Date.parse(x509.validTo);
-          if (Number.isFinite(notAfter) && notAfter - Date.now() < 7 * 86_400_000) expired = true;
-        } catch {
-          expired = true;
-        }
+      try {
+        const x509 = new crypto.X509Certificate(cert);
+        const notAfter = Date.parse(x509.validTo);
+        if (Number.isFinite(notAfter) && notAfter - Date.now() < 7 * 86_400_000) expired = true;
+      } catch {
+        expired = true;
       }
       if (!expired && cert.includes('CERTIFICATE') && key.includes('PRIVATE KEY')) {
         return { cert, key, fingerprint: fingerprintPem(cert), generated: false };
       }
-      if (expired && !certPathOverride) {
+      if (expired) {
         // eslint-disable-next-line no-console
         console.warn('[Ternimal] TLS certificate expired/expiring — regenerating (clients must re-accept once)');
       }

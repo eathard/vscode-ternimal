@@ -13,7 +13,7 @@ export class RingBuffer {
   private readonly maxBytes: number;
 
   constructor(maxBytes: number = DEFAULT_MAX_BYTES) {
-    if (maxBytes <= 0) throw new Error('RingBuffer maxBytes must be > 0');
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0) throw new Error('RingBuffer maxBytes must be > 0');
     this.maxBytes = maxBytes;
   }
 

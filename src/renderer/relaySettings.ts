@@ -18,14 +18,25 @@ const locale = detectLocale(navigator.language);
 
 let overlay: HTMLElement | null = null;
 let unsubscribeStatus: (() => void) | null = null;
+let viewSeq = 0;
+
+function onDocKeyDown(e: KeyboardEvent): void {
+  if (e.key !== 'Escape') return;
+  const viewMask = document.querySelector('.rs-view-mask');
+  if (viewMask) {
+    viewMask.remove();
+    return;
+  }
+  closePanel();
+}
 
 export function openRelaySettings(): void {
   if (overlay) {
-    overlay.remove();
-    unsubscribeStatus?.();
+    closePanel();
   }
   overlay = buildPanel();
   document.body.appendChild(overlay);
+  document.addEventListener('keydown', onDocKeyDown);
   unsubscribeStatus = window.electronAPI.onRelayStatus((e: RelayStatusEvent) => {
     const el = overlay?.querySelector<HTMLSpanElement>('.rs-status-value');
     if (el) el.textContent = t(locale, `settings.relay.state.${e.state}`);
@@ -36,6 +47,8 @@ export function openRelaySettings(): void {
 }
 
 function closePanel(): void {
+  viewSeq++;
+  document.removeEventListener('keydown', onDocKeyDown);
   unsubscribeStatus?.();
   unsubscribeStatus = null;
   overlay?.remove();
@@ -360,9 +373,6 @@ function buildPanel(): HTMLElement {
   wrap.appendChild(el('div', 'rs-version', `v${appVersion}`));
 
   root.appendChild(wrap);
-  root.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closePanel();
-  });
   return root;
 
   function setMsg(text: string, isError: boolean): void {
@@ -444,7 +454,17 @@ async function refreshSubcodes(): Promise<void> {
           const btn = el('button', 'rs-button rs-small', label) as HTMLButtonElement;
           btn.addEventListener('click', () => {
             if (opts.permanent && !window.confirm(t(locale, 'settings.relay.renewPConfirm'))) return;
-            void window.electronAPI.relayRenewSubcode(sub.id, opts).then(refreshSubcodes);
+            void window.electronAPI
+              .relayRenewSubcode(sub.id, opts)
+              .then(refreshSubcodes)
+              .catch((err) => {
+                const msgEl = overlay?.querySelector<HTMLElement>('.rs-msg');
+                if (msgEl) {
+                  msgEl.textContent = err instanceof Error ? err.message : String(err);
+                  msgEl.classList.add('rs-error');
+                  msgEl.classList.remove('rs-hidden');
+                }
+              });
           });
           row.appendChild(btn);
         }
@@ -454,7 +474,17 @@ async function refreshSubcodes(): Promise<void> {
         ? el('button', 'rs-button rs-small rs-danger', t(locale, 'settings.relay.delete'))
         : el('button', 'rs-button rs-small rs-danger', t(locale, 'settings.relay.revoke'));
       action.addEventListener('click', () => {
-        void window.electronAPI.relayRevokeSubcode(sub.id, sub.revoked).then(refreshSubcodes);
+        void window.electronAPI
+          .relayRevokeSubcode(sub.id, sub.revoked)
+          .then(refreshSubcodes)
+          .catch((err) => {
+            const msgEl = overlay?.querySelector<HTMLElement>('.rs-msg');
+            if (msgEl) {
+              msgEl.textContent = err instanceof Error ? err.message : String(err);
+              msgEl.classList.add('rs-error');
+              msgEl.classList.remove('rs-hidden');
+            }
+          });
       });
       row.appendChild(action);
       // 查看访问信息（view）：吊销按钮右侧 —— 二维码 + 可复制分享链接
@@ -474,6 +504,7 @@ async function refreshSubcodes(): Promise<void> {
 
 /** view 弹窗：二维码 + 分享链接 + 复制按钮（点击遮罩关闭）。 */
 async function showSubcodeView(sub: RelaySubcodeInfo): Promise<void> {
+  const token = ++viewSeq;
   document.querySelector('.rs-view-mask')?.remove();
   const mask = el('div', 'rs-view-mask');
   const card = el('div', 'rs-view-card');
@@ -483,6 +514,7 @@ async function showSubcodeView(sub: RelaySubcodeInfo): Promise<void> {
   } catch {
     /* 落到错误文案 */
   }
+  if (!overlay || token !== viewSeq) return;
   if (!data) {
     card.appendChild(el('div', 'rs-view-err', t(locale, 'settings.relay.notRegistered')));
     mask.appendChild(card);

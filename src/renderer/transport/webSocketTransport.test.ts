@@ -219,4 +219,66 @@ describe('WebSocketTransport connection stability regressions', () => {
     expect(FakeWs.instances).toHaveLength(2);
     tp.dispose();
   });
+
+  it('non-fatal server error frame (4003/4004) keeps ready relay client interactive', () => {
+    const tp = new WebSocketTransport('wss://localhost/join', {
+      wsImpl: FakeWs,
+      relay: { subCode: 'tsub_v1_test', token: 'tok-32-chars-minimum-xxxxxxxxxxx' },
+    });
+    const ws = FakeWs.instances[0];
+    ws.open();
+    ws.emitMessage({ type: 'auth-ok', clientId: 'gc-1' });
+    expect(tp.relayGate).toBe('ready');
+
+    ws.emitMessage({ type: 'error', code: 4003, message: 'no session' });
+    expect(tp.relayGate).toBe('ready');
+    const before = ws.sent.length;
+    tp.input('tab-1', 'hello');
+    expect(ws.sent.length).toBe(before + 1);
+
+    ws.emitMessage({ type: 'error', code: 4005, message: 'bad token' });
+    expect(tp.relayGate).toBe('denied');
+    tp.dispose();
+  });
+
+  it('LAN client enters ready gate on open and drops null JSON safely', () => {
+    const tp = new WebSocketTransport('wss://localhost/ws', { wsImpl: FakeWs });
+    const states: string[] = [];
+    tp.onRelayState((s) => states.push(s));
+    const ws = FakeWs.instances[0];
+    ws.open();
+    expect(states).toContain('ready');
+    expect(() => ws.onmessage?.({ data: 'null' } as MessageEvent)).not.toThrow();
+    tp.dispose();
+  });
+
+  it('concurrent createTab calls resolve to distinct session IDs', async () => {
+    const tp = new WebSocketTransport('wss://localhost/ws', { wsImpl: FakeWs });
+    const ws = FakeWs.instances[0];
+    ws.open();
+
+    const p1 = tp.createTab({ shell: '', cwd: '' });
+    const p2 = tp.createTab({ shell: '', cwd: '' });
+    ws.emitMessage({
+      type: 'tabs',
+      tabs: [
+        { id: 'tab-a', title: 'a', pid: 1, cols: 80, rows: 24, createdAt: 1 },
+        { id: 'tab-b', title: 'b', pid: 2, cols: 80, rows: 24, createdAt: 2 },
+      ],
+    });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(new Set([r1.id, r2.id])).toEqual(new Set(['tab-a', 'tab-b']));
+    tp.dispose();
+  });
+
+  it('drops geo-claim/geo-release when offline instead of queuing stale outbox frames', () => {
+    const tp = new WebSocketTransport('wss://localhost/join', {
+      wsImpl: FakeWs,
+      relay: { subCode: 'tsub_v1_test', token: 'tok-32-chars-minimum-xxxxxxxxxxx' },
+    });
+    tp.claimGeometry('tab-1');
+    tp.releaseGeometry('tab-1');
+    expect((tp as unknown as { outbox: string[] }).outbox).toHaveLength(0);
+    tp.dispose();
+  });
 });

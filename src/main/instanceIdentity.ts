@@ -54,7 +54,7 @@ function mix(a: string, b: string, t: number): string {
 export function resolveInstanceId(argv: string[], env: NodeJS.ProcessEnv): string {
   const fromArg = argv.find((a) => a.startsWith('--ternimal-instance='));
   if (fromArg) {
-    const id = fromArg.split('=')[1]?.trim() ?? '';
+    const id = fromArg.slice('--ternimal-instance='.length).trim();
     // 实例 id 进文件路径：仅允许字母数字-_（防路径注入）
     if (/^[A-Za-z0-9_-]{1,32}$/.test(id)) return id;
   }

@@ -53,6 +53,9 @@ export function loadConfig(file) {
       throw new Error(`relay-config.json 解析失败（拒绝启动以防配置被默认值覆盖重写）: ${err.message}`);
     }
   }
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('relay-config.json 顶层必须是 JSON 对象');
+  }
   return {
     ...structuredClone(DEFAULT_CONFIG),
     ...raw,
@@ -66,7 +69,7 @@ export function loadConfig(file) {
  */
 export function saveConfig(file, cfg) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(tmp, file);
 }

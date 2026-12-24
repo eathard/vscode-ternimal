@@ -95,8 +95,21 @@ function dialControl(opts = {}) {
   // 仅统计消息会把「空闲但健康」的连接在 100s 时误杀（每隔百秒假重连）。
   // 超过 3 个周期无任何帧（中继冻结/代理半开，不会收到 close）→ 主动断开走重连。
   let lastAliveAt = Date.now();
-  const touchAlive = () => { lastAliveAt = Date.now(); };
+  const touchAlive = () => {
+    if (control !== ws) return;
+    lastAliveAt = Date.now();
+  };
   const watchdog = setInterval(() => {
+    if (control !== ws) {
+      clearInterval(watchdog);
+      return;
+    }
+    if (state === 'starting') {
+      if (Date.now() - lastAliveAt > 30_000) {
+        try { ws.terminate(); } catch { /* 已死 */ }
+      }
+      return;
+    }
     if (state !== 'registered') return;
     if (Date.now() - lastAliveAt > 100_000) {
       try { ws.terminate(); } catch { /* 已死 */ }
@@ -107,6 +120,7 @@ function dialControl(opts = {}) {
   ws.on('pong', touchAlive);
 
   ws.on('open', () => {
+    if (control !== ws) return;
     touchAlive();
     const reg = { v: 1, proto: 2, type: 'register', masterCode: cfg.masterCode };
     if (opts.force) reg.force = true; // 强制接管/夺回：面板人工点击才会传
@@ -114,6 +128,7 @@ function dialControl(opts = {}) {
   });
 
   ws.on('message', (raw) => {
+    if (control !== ws) return;
     touchAlive();
     let m;
     try { m = JSON.parse(raw.toString()); } catch { return; }
@@ -367,7 +382,7 @@ async function handleCommand(msg) {
     if (!cfg) return reply({ ok: false, error: 'not configured' });
     if (msg.cmd === 'issue-subcode') {
       const r = await apiCall('POST', '/api/channels/subcodes', { ttlHours: msg.ttlHours, label: msg.label });
-      return reply(r.ok ? { ok: true, subCode: r.subCode, id: r.id, expiresAt: r.expiresAt } : { ok: false, status: r.status });
+      return reply(r.ok ? { ok: true, subCode: r.subCode, subCodeId: r.id, expiresAt: r.expiresAt } : { ok: false, status: r.status });
     }
     if (msg.cmd === 'list-subcodes') {
       const r = await apiCall('GET', '/api/channels/subcodes');

@@ -1,10 +1,16 @@
-const { remove, rename, writeFile } = require('fs-extra');
+const { pathExists, remove, rename, writeFile } = require('fs-extra');
 const path = require('path');
 
 exports.default = async function (context) {
   if (context.electronPlatformName === 'linux') {
     const appOutDir = context.appOutDir;
     const originalBin = path.join(appOutDir, 'ternimal');
+
+    // Guard against re-running on an already-packed directory (would wrap the wrapper)
+    if (await pathExists(originalBin + '.real')) {
+      console.log('  • wrapper already installed (skipping)');
+      return;
+    }
 
     // Remove chrome-sandbox to avoid SUID sandbox crashes
     try {

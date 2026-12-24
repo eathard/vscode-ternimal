@@ -22,7 +22,7 @@ function tintByLuminance(img: Electron.NativeImage, colorHex: string): Electron.
   const b = parseInt(h.slice(4, 6), 16);
   const out = Buffer.alloc(bitmap.length);
   for (let i = 0; i < bitmap.length; i += 4) {
-    const lum = (bitmap[i] * 299 + bitmap[i + 1] * 587 + bitmap[i + 2] * 114) / 1000 / 255;
+    const lum = (bitmap[i + 2] * 299 + bitmap[i + 1] * 587 + bitmap[i] * 114) / 1000 / 255;
     out[i] = Math.round(b * lum); // BGRA 顺序
     out[i + 1] = Math.round(g * lum);
     out[i + 2] = Math.round(r * lum);
@@ -43,6 +43,8 @@ export interface TrayDeps {
   locale: Locale;
   /** Actual listen port (may differ from configured when ephemeral). */
   getPort: () => number;
+  /** Actual listen host (e.g. 127.0.0.1 when narrowed for relay). */
+  getHost?: () => string;
   certFingerprint: string;
   showWindow: () => void;
   /** Full application shutdown: PTYs, server, quit. */
@@ -63,6 +65,7 @@ export interface TrayDeps {
 export class TrayController {
   private tray: Tray | null = null;
   private infoWindow: BrowserWindow | null = null;
+  private infoWindowOpening = false;
   private readonly deps: TrayDeps;
 
   constructor(deps: TrayDeps) {
@@ -165,65 +168,74 @@ export class TrayController {
     this.tray.setContextMenu(Menu.buildFromTemplate(menu));
     // P2：tooltip 不再携带 #T=令牌——一次悬停就把承载凭据暴露给肩窥/
     // 屏幕共享。令牌仍可经「查看访问信息」点击获取。
+    const label = deps.identity.isDefault ? 'Ternimal' : `Ternimal [${deps.identity.id}]`;
     this.tray.setToolTip(
       relayState === 'on'
-        ? `Ternimal — ${t(deps.locale, 'tray.relay.on')} — ${this.accessUrl().split('#')[0]}`
-        : `Ternimal — ${this.accessUrl().split('#')[0]}`
+        ? `${label} — ${t(deps.locale, 'tray.relay.on')} — ${this.accessUrl().split('#')[0]}`
+        : `${label} — ${this.accessUrl().split('#')[0]}`
     );
   }
 
   /** Access URL carrying the token in the FRAGMENT (never sent to the
    *  server, not logged, stripped by the auth page after exchange). */
   accessUrl(): string {
-    return `https://${lanIp()}:${this.deps.getPort()}/#T=${this.deps.auth.getToken()}`;
+    const bound = this.deps.getHost?.();
+    const host = bound && bound !== '0.0.0.0' && bound !== '::' ? bound : lanIp();
+    return `https://${host}:${this.deps.getPort()}/#T=${this.deps.auth.getToken()}`;
   }
 
   /** Desktop window: QR code + URL + token + cert fingerprint.
    * TC-R2-02: 中继已连接时切换为中继分享链接二维码（远端扫码即入）。 */
   private async showAccessInfo(): Promise<void> {
-    const relayUrl =
-      this.deps.relay && this.deps.relay.state() === 'on'
-        ? await this.deps.relay.shareUrl().catch(() => null)
-        : null;
-    const displayUrl = relayUrl ?? this.accessUrl();
-    let qrDataUrl = '';
+    if (this.infoWindowOpening) return;
+    this.infoWindowOpening = true;
     try {
-      qrDataUrl = await QRCode.toDataURL(displayUrl, {
-        width: 320,
-        margin: 2,
-        color: { dark: '#1e1e1e', light: '#ffffff' },
+      const relayUrl =
+        this.deps.relay && this.deps.relay.state() === 'on'
+          ? await this.deps.relay.shareUrl().catch(() => null)
+          : null;
+      const displayUrl = relayUrl ?? this.accessUrl();
+      let qrDataUrl = '';
+      try {
+        qrDataUrl = await QRCode.toDataURL(displayUrl, {
+          width: 320,
+          margin: 2,
+          color: { dark: '#1e1e1e', light: '#ffffff' },
+        });
+      } catch {
+        // QR generation failing must not block showing textual info.
+      }
+      const html = accessInfoHtml({
+        url: displayUrl,
+        token: this.deps.auth.getToken(),
+        fingerprint: this.deps.certFingerprint,
+        qrDataUrl,
+        locale: this.deps.locale,
+        relayMode: !!relayUrl,
       });
-    } catch {
-      // QR generation failing must not block showing textual info.
-    }
-    const html = accessInfoHtml({
-      url: displayUrl,
-      token: this.deps.auth.getToken(),
-      fingerprint: this.deps.certFingerprint,
-      qrDataUrl,
-      locale: this.deps.locale,
-      relayMode: !!relayUrl,
-    });
-    const encoded = 'data:text/html;charset=utf-8;base64,' + Buffer.from(html, 'utf8').toString('base64');
+      const encoded = 'data:text/html;charset=utf-8;base64,' + Buffer.from(html, 'utf8').toString('base64');
 
-    if (this.infoWindow && !this.infoWindow.isDestroyed()) {
+      if (this.infoWindow && !this.infoWindow.isDestroyed()) {
+        this.infoWindow.loadURL(encoded);
+        this.infoWindow.show();
+        this.infoWindow.focus();
+        return;
+      }
+      this.infoWindow = new BrowserWindow({
+        width: 460,
+        height: 640,
+        title: t(this.deps.locale, 'info.title'),
+        resizable: false,
+        autoHideMenuBar: true,
+        backgroundColor: '#1e1e1e',
+      });
+      this.infoWindow.on('closed', () => {
+        this.infoWindow = null;
+      });
       this.infoWindow.loadURL(encoded);
-      this.infoWindow.show();
-      this.infoWindow.focus();
-      return;
+    } finally {
+      this.infoWindowOpening = false;
     }
-    this.infoWindow = new BrowserWindow({
-      width: 460,
-      height: 640,
-      title: t(this.deps.locale, 'info.title'),
-      resizable: false,
-      autoHideMenuBar: true,
-      backgroundColor: '#1e1e1e',
-    });
-    this.infoWindow.on('closed', () => {
-      this.infoWindow = null;
-    });
-    this.infoWindow.loadURL(encoded);
   }
 
   destroy(): void {
@@ -243,6 +255,12 @@ function lanIp(): string {
   return '127.0.0.1';
 }
 
+function escapeHtml(s: string): string {
+  return String(s).replace(/[&<>"']/g, (c) => (
+    c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : c === '"' ? '&quot;' : '&#39;'
+  ));
+}
+
 function accessInfoHtml(info: {
   url: string;
   token: string;
@@ -252,12 +270,12 @@ function accessInfoHtml(info: {
   relayMode?: boolean;
 }): string {
   const L = info.locale;
-  const heading = info.relayMode ? t(L, 'info.relayHeading') : t(L, 'info.heading');
-  const tip = info.relayMode ? t(L, 'info.relayTip') : t(L, 'info.tip');
-  const urlLabel = info.relayMode ? t(L, 'settings.relay.shareTip') : t(L, 'info.url');
-  const qr = info.qrDataUrl
+  const heading = escapeHtml(info.relayMode ? t(L, 'info.relayHeading') : t(L, 'info.heading'));
+  const tip = escapeHtml(info.relayMode ? t(L, 'info.relayTip') : t(L, 'info.tip'));
+  const urlLabel = escapeHtml(info.relayMode ? t(L, 'settings.relay.shareTip') : t(L, 'info.url'));
+  const qr = info.qrDataUrl && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(info.qrDataUrl)
     ? `<img src="${info.qrDataUrl}" width="320" height="320" alt="QR">`
-    : `<div class="err">${t(L, 'info.qrFailed')}</div>`;
+    : `<div class="err">${escapeHtml(t(L, 'info.qrFailed'))}</div>`;
   return `<!DOCTYPE html>
 <html lang="zh">
 <head>
@@ -280,9 +298,9 @@ function accessInfoHtml(info: {
   <h1>${heading}</h1>
   <div class="qr">${qr}</div>
   <div class="tip">${tip.split('\n').join('<br>')}</div>
-  <div class="row"><b>${urlLabel}</b><code>${info.url}</code></div>
-  <div class="row"><b>${t(L, 'info.token')}</b><code>${info.token}</code></div>
-  <div class="row"><b>${t(L, 'info.fp')}</b><code>${info.fingerprint}</code></div>
+  <div class="row"><b>${urlLabel}</b><code>${escapeHtml(info.url)}</code></div>
+  <div class="row"><b>${escapeHtml(t(L, 'info.token'))}</b><code>${escapeHtml(info.token)}</code></div>
+  <div class="row"><b>${escapeHtml(t(L, 'info.fp'))}</b><code>${escapeHtml(info.fingerprint)}</code></div>
 </body>
 </html>`;
 }

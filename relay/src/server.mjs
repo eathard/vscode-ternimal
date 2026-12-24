@@ -131,7 +131,13 @@ export class RelayServer {
 
     this.wss = new WebSocketServer({ noServer: true, maxPayload: this.maxPayloadBytes });
     this.server.on('upgrade', (req, socket, head) => {
-      const pathname = new URL(req.url ?? '/', 'http://relay.local').pathname;
+      let pathname;
+      try {
+        pathname = new URL(req.url ?? '/', 'http://relay.local').pathname;
+      } catch {
+        socket.destroy();
+        return;
+      }
       if (pathname !== '/control' && pathname !== '/join' && pathname !== '/pipe') {
         socket.destroy();
         return;
@@ -194,7 +200,7 @@ export class RelayServer {
    * 限流记录。末值才是代理亲手追加的那个。 */
   clientIp(req) {
     const remote = req.socket?.remoteAddress ?? '';
-    if (this.trustedProxy && (remote === '127.0.0.1' || remote === '::1')) {
+    if (this.trustedProxy && (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1')) {
       const xff = req.headers['x-forwarded-for'];
       if (typeof xff === 'string' && xff.length > 0) {
         const parts = xff.split(',').map((x) => x.trim()).filter(Boolean);
@@ -282,6 +288,7 @@ export class RelayServer {
   /** 首帧守卫：超时未发首帧 → FIRST_FRAME_TIMEOUT 断链。 */
   firstFrameGuard(ws, onFrame) {
     const timer = setTimeout(() => this.errorThenClose(ws, CLOSE.FIRST_FRAME_TIMEOUT, 'first frame timeout'), this.firstFrameTimeoutMs);
+    ws.once('close', () => clearTimeout(timer));
     ws.once('message', (data, isBinary) => {
       clearTimeout(timer);
       onFrame(isBinary ? '' : data.toString('utf8'));
@@ -293,6 +300,7 @@ export class RelayServer {
   onControl(ws, req) {
     const ip = this.clientIp(req);
     this.firstFrameGuard(ws, (raw) => {
+      if (this.byIp.isLocked(ip)) return this.errorThenClose(ws, CLOSE.RATE_LIMITED, 'rate limited');
       const msg = parseControlFirst(raw);
       // P1：锁定期零处理（同 join 路径）。
       if (this.byIp.isLocked(ip)) return this.errorThenClose(ws, CLOSE.RATE_LIMITED, 'rate limited');
@@ -346,11 +354,21 @@ export class RelayServer {
           const onProbePong = () => { probePong = true; };
           prev.ws.on('pong', onProbePong);
           try { prev.ws.ping(); } catch { /* gone */ }
-          setTimeout(() => {
+          const probeTimer = setTimeout(() => {
             prev.ws.off('pong', onProbePong);
+            prev.ws.off('close', onPrevClose);
+            ws.off('close', onNewClose);
             if (ws.readyState !== OPEN) return;
+            if (entry.revoked || (entry.expiresAt && entry.expiresAt <= Date.now())) {
+              this.errorThenClose(ws, CLOSE.BAD_CODE, 'bad code');
+              return;
+            }
             if (ch.control !== prev) {
-              if (!ch.control) { acceptRegister(); return; } // 探测期间旧连接自然死亡
+              if (!ch.control) {
+                ch.masterEntry = entry;
+                acceptRegister();
+                return;
+              } // 探测期间旧连接自然死亡
               try { ws.send(JSON.stringify({ type: CTRL.OCCUPIED })); } catch { /* gone */ }
               this.errorThenClose(ws, CLOSE.OCCUPIED, 'master in use');
               return; // 探测期间第三方注册成功 → 占用语义不变
@@ -363,10 +381,36 @@ export class RelayServer {
               // 僵尸接管：与旧版 last-wins 同路径
               this.errorThenClose(prev.ws, CLOSE.TAKEOVER, 'superseded');
               this.reapChannel(ch, 'takeover');
+              ch.masterEntry = entry;
               acceptRegister();
               this.info(`channel ${channelId.slice(0, 8)}… zombie takeover (${ip})`);
             }
           }, 2500);
+          const onNewClose = () => {
+            clearTimeout(probeTimer);
+            prev.ws.off('pong', onProbePong);
+            prev.ws.off('close', onPrevClose);
+          };
+          const onPrevClose = () => {
+            // Do not wait full 2.5s if prev dies during probe; let timer callback run next tick
+            clearTimeout(probeTimer);
+            prev.ws.off('pong', onProbePong);
+            ws.off('close', onNewClose);
+            if (ws.readyState !== OPEN) return;
+            if (entry.revoked || (entry.expiresAt && entry.expiresAt <= Date.now())) {
+              this.errorThenClose(ws, CLOSE.BAD_CODE, 'bad code');
+              return;
+            }
+            if (!ch.control) {
+              ch.masterEntry = entry;
+              acceptRegister();
+            } else if (ch.control !== prev) {
+              try { ws.send(JSON.stringify({ type: CTRL.OCCUPIED })); } catch { /* gone */ }
+              this.errorThenClose(ws, CLOSE.OCCUPIED, 'master in use');
+            }
+          };
+          ws.once('close', onNewClose);
+          prev.ws.once('close', onPrevClose);
         }
         return;
       }
@@ -382,6 +426,7 @@ export class RelayServer {
     // firstFrameGuard + 事后挂监听——join 与 auth 同一 TCP 段到达时，第二帧
     // 的 message 事件会在监听挂上之前发射而丢失（R-M3 真实 transport 暴露）。
     const guard = setTimeout(() => this.errorThenClose(ws, CLOSE.FIRST_FRAME_TIMEOUT, 'first frame timeout'), this.firstFrameTimeoutMs);
+    ws.once('close', () => clearTimeout(guard));
     let joinHandled = false;
     let earlySink = null;
     ws.on('message', (data, isBinary) => {
@@ -475,6 +520,7 @@ export class RelayServer {
   onPipe(ws, req) {
     const ip = this.clientIp(req);
     this.firstFrameGuard(ws, (raw) => {
+      if (this.byIp.isLocked(ip)) return this.errorThenClose(ws, CLOSE.RATE_LIMITED, 'rate limited');
       const msg = parseControlFirst(raw);
       if (!msg || msg.type !== CTRL.PIPE) {
         this.byIp.fail(ip); this.byKey.fail('pipe');
@@ -677,7 +723,7 @@ export class RelayServer {
     const m = /^scrypt\$([0-9a-f]+)\$([0-9a-f]+)$/.exec(this.adminHash ?? '');
     if (!m) return Promise.resolve(false);
     const want = Buffer.from(m[2], 'hex');
-    if (this.loginBusy >= 2) return Promise.resolve(false); // 并发闸：超出即拒绝
+    if (this.loginBusy >= 2) return Promise.resolve('busy'); // 并发闸：返回 busy 以返回 429 而非误扣密码失败
     this.loginBusy += 1;
     return new Promise((resolve) => {
       crypto.scrypt(String(pw), Buffer.from(m[1], 'hex'), want.length, (err, got) => {
@@ -798,7 +844,10 @@ export class RelayServer {
       if (this.byIp.isLocked(ip)) return send(429, { error: 'rate limited' });
       if (!this.adminHash) return send(404, { error: 'admin not configured' });
       const body = await readJson(req);
-      if (!body || !(await this.verifyAdminPasswordAsync(String(body.password ?? '')))) {
+      if (body === 'too-large') return send(413, { error: 'payload too large' });
+      const verdict = body && typeof body === 'object' ? await this.verifyAdminPasswordAsync(String(body.password ?? '')) : false;
+      if (verdict === 'busy') return send(429, { error: 'too many concurrent logins' });
+      if (!verdict) {
         this.byIp.fail(ip);
         return send(401, { error: this.byIp.isLocked(ip) ? 'rate limited' : 'bad password' });
       }
@@ -856,7 +905,8 @@ export class RelayServer {
       if (mm && req.method === 'POST') {
         if (!this.adminOk(req)) return send(401, { error: 'unauthorized' });
         const body = await readJson(req);
-        const days = Number(body?.days ?? 30);
+        if (body === 'too-large') return send(413, { error: 'payload too large' });
+        const days = Number((body && typeof body === 'object' ? body.days : undefined) ?? 30);
         if (!Number.isFinite(days) || days <= 0 || days > 3650) return send(400, { error: 'bad days' });
         const m = this.masters.find((x) => x.hash.slice(0, 8) === mm[1]);
         if (!m) return send(404, { error: 'no such master' });
@@ -892,7 +942,8 @@ export class RelayServer {
     }
     if (p === '/api/admin/access' && req.method === 'PUT') {
       if (!this.adminOk(req)) return send(401, { error: 'unauthorized' });
-      const body = await readJson(req);
+      const body = await readJson(req, 64 * 1024);
+      if (body === 'too-large') return send(413, { error: 'payload too large' });
       if (!body || typeof body !== 'object') return send(400, { error: 'bad body' });
       if (body.publicUrl !== undefined) {
         const u = String(body.publicUrl ?? '').trim().replace(/\/+$/, '');
@@ -914,12 +965,12 @@ export class RelayServer {
     if (p === '/api/admin/token' && req.method === 'POST') {
       if (!this.adminOk(req)) return send(401, { error: 'unauthorized' });
       const body = await readJson(req);
-      const code = String(body?.code ?? '').trim();
+      if (body === 'too-large') return send(413, { error: 'payload too large' });
+      const code = String((body && typeof body === 'object' ? body.code : '') ?? '').trim();
       if (!code.startsWith('trelay_v1_')) return send(400, { error: 'code must be trelay_v1_…' });
       if (!this.publicUrl) return send(400, { error: 'publicUrl not bound — PUT /api/admin/access first（或 CLI bind-access）' });
       const entry = this.verifyMaster(code);
       if (!entry) return send(404, { error: 'unknown master code' });
-      if (entry.revoked) return send(409, { error: 'master revoked' });
       // 明文主码仅在内存中短暂存在（拼口令即弃，不落盘不进日志）
       const token = encodeAccessToken({
         url: this.publicUrl, master: code, caPem: this.publicCaPem,
@@ -934,7 +985,7 @@ export class RelayServer {
       const body = await readJson(req);
       if (!body || typeof body !== 'object') return send(400, { error: 'bad body' });
       // 主码 → 本通道；管理会话 → 显式 channelId（管理页代签）
-      const channelId = authed() ?? (this.adminOk(req) && body.channelId ? body.channelId : null);
+      const channelId = authed() ?? (this.adminOk(req) && typeof body.channelId === 'string' && body.channelId.length > 0 ? body.channelId : null);
       if (!channelId) return send(401, { error: 'unauthorized' });
       const rec = this.store.issueSubCode(channelId, {
         ttlHours: body.ttlHours ?? this.subcodeTtlHours ?? 6,
@@ -945,6 +996,7 @@ export class RelayServer {
     }
 
     if (p === '/api/channels/subcodes' && req.method === 'GET') {
+      if (this.byIp.isLocked(ip)) return send(429, { error: 'rate limited' });
       const q = url.searchParams;
       const channelId = authed() ?? (this.adminOk(req) && q.get('channel') ? q.get('channel') : null);
       if (!channelId) return send(401, { error: 'unauthorized' });
@@ -963,10 +1015,12 @@ export class RelayServer {
       const rm = p.match(/^\/api\/channels\/subcodes\/([^/]+)\/renew$/);
       if (rm && req.method === 'POST') {
         if (this.byIp.isLocked(ip)) return send(429, { error: 'rate limited' });
+        const isAdmin = this.adminOk(req);
+        const authedChannel = isAdmin ? null : authed();
+        if (!isAdmin && !authedChannel) return send(401, { error: 'unauthorized' });
         const rec = this.store.findSubCodeById(rm[1]);
         if (!rec) return send(404, { error: 'no such subcode' });
-        // 授权：管理会话；或属主主码（authed() 返回其通道 id）
-        if (!this.adminOk(req) && authed() !== rec.channelId) return send(401, { error: 'unauthorized' });
+        if (!isAdmin && authedChannel !== rec.channelId) return send(401, { error: 'unauthorized' });
         const body = await readJson(req);
         if (!body || typeof body !== 'object') return send(400, { error: 'bad body' });
         if (body.permanent !== true && body.days === undefined) return send(400, { error: 'days or permanent required' });
@@ -978,6 +1032,7 @@ export class RelayServer {
     }
     const m = p.match(/^\/api\/channels\/subcodes\/([^/]+)$/);
     if (m && req.method === 'DELETE') {
+      if (this.byIp.isLocked(ip)) return send(429, { error: 'rate limited' });
       const q = url.searchParams;
       const channelId = authed() ?? (this.adminOk(req) && q.get('channel') ? q.get('channel') : null);
       if (!channelId) return send(401, { error: 'unauthorized' });
@@ -1014,7 +1069,12 @@ export class RelayServer {
       res.end(text);
     };
     if (!this.webRoot) return finish(404, 'not found');
-    const rel = p === '/' ? 'index.html' : decodeURIComponent(p).replace(/^\/static\//, '').replace(/^\//, '');
+    let rel;
+    try {
+      rel = p === '/' ? 'index.html' : decodeURIComponent(p).replace(/^\/static\//, '').replace(/^\//, '');
+    } catch {
+      return finish(400, 'bad request');
+    }
     const root = path.resolve(this.webRoot);
     const abs = path.resolve(root, rel);
     if (abs !== root && !abs.startsWith(root + path.sep)) {
@@ -1039,21 +1099,31 @@ function readJson(req, maxBytes = 4096) {
   return new Promise((resolve) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
     req.on('data', (c) => {
+      if (settled) return;
       size += c.length;
       if (size > maxBytes) {
-        req.destroy();
-        return resolve(null);
+        settled = true;
+        resolve('too-large');
+        req.resume();
+        return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
         resolve(chunks.length === 0 ? {} : JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch {
         resolve(null);
       }
     });
-    req.on('error', () => resolve(null));
+    req.on('error', () => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    });
   });
 }

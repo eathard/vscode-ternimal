@@ -16,8 +16,13 @@ export class ThemeManager {
   private changeCallbacks: ((theme: Record<string, string>) => void)[] = [];
 
   constructor() {
-    const saved = localStorage.getItem('ternimal-theme');
-    this.currentThemeName = saved && THEMES[saved] ? saved : 'dark';
+    let saved: string | null = null;
+    try {
+      saved = localStorage.getItem('ternimal-theme');
+    } catch {
+      /* storage unavailable */
+    }
+    this.currentThemeName = saved && Object.prototype.hasOwnProperty.call(THEMES, saved) ? saved : 'dark';
   }
 
   getCurrentTheme(): Record<string, string> {
@@ -29,9 +34,13 @@ export class ThemeManager {
   }
 
   setTheme(name: string): void {
-    if (THEMES[name]) {
+    if (Object.prototype.hasOwnProperty.call(THEMES, name)) {
       this.currentThemeName = name;
-      localStorage.setItem('ternimal-theme', name);
+      try {
+        localStorage.setItem('ternimal-theme', name);
+      } catch {
+        /* storage unavailable */
+      }
       const theme = THEMES[name].colors;
       this.changeCallbacks.forEach((cb) => cb(theme));
     }

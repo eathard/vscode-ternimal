@@ -55,5 +55,6 @@ describe('RingBuffer', () => {
   it('rejects non-positive cap', () => {
     expect(() => new RingBuffer(0)).toThrow();
     expect(() => new RingBuffer(-1)).toThrow();
+    expect(() => new RingBuffer(NaN)).toThrow();
   });
 });

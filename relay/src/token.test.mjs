@@ -63,6 +63,16 @@ describe('encodeAccessToken / decodeAccessToken', () => {
     const long = await decodeAccessToken(encodeAccessToken({ url: 'https://a.b', master: 'trelay_v1_X', label: 'x'.repeat(100) }));
     expect(long.config.label.length).toBe(64);
   });
+
+  it('T-08 拒绝含非法字符/脚本的 URL', async () => {
+    const zlib = await import('node:zlib');
+    const crypto = await import('node:crypto');
+    const payload = Buffer.from(JSON.stringify({ v: 1, url: 'https://a.b/<script>alert(1)</script>', master: 'trelay_v1_X' }));
+    const b64 = zlib.deflateRawSync(payload).toString('base64url');
+    const sum = crypto.createHash('sha256').update(b64).digest('hex').slice(0, 8);
+    const d = await decodeAccessToken(`${TOKEN_PREFIX}${b64}_${sum}`);
+    expect(d.ok).toBe(false);
+  });
 });
 
 describe('caFingerprint', () => {

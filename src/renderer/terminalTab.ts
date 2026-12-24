@@ -66,10 +66,22 @@ export class TerminalTab {
     this.container.dataset.tabId = this.id;
     parentContainer.appendChild(this.container);
 
+    const transport = getTransport();
+
+    // xterm resize -> session BEFORE attachToDom: initial fit fires
+    // synchronously inside attachToDom, syncing the registry's initial
+    // 80x24 to the real viewport.
+    // Geometry ownership (phone follow-mode): followers render the shared
+    // stream at their own fitted width but NEVER resize the PTY — rotation
+    // and keyboard-open stay pure display changes on the viewer.
+    this.wrapper.onResize((cols, rows) => {
+      if (this.alive && this.geometryOwner) {
+        transport.resize(this.id, cols, rows);
+      }
+    });
+
     // Attach xterm to DOM
     this.wrapper.attachToDom(this.container);
-
-    const transport = getTransport();
 
     // Wire bidirectional data flow (VS Code terminalInstance.ts:856-862 pattern)
     // xterm -> session (user input; passes the soft-keyboard transform)
@@ -113,17 +125,6 @@ export class TerminalTab {
         }
       })
     );
-
-    // xterm resize -> session (fit fires right after attachToDom, syncing
-    // the registry's initial 80x24 to the real viewport).
-    // Geometry ownership (phone follow-mode): followers render the shared
-    // stream at their own fitted width but NEVER resize the PTY — rotation
-    // and keyboard-open stay pure display changes on the viewer.
-    this.wrapper.onResize((cols, rows) => {
-      if (this.alive && this.geometryOwner) {
-        transport.resize(this.id, cols, rows);
-      }
-    });
   }
 
   getTitle(): string {

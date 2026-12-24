@@ -175,7 +175,13 @@ export class RemoteServer {
     });
 
     this.server.on('upgrade', (req, socket, head) => {
-      const { pathname } = new URL(req.url || '/', 'https://localhost');
+      let pathname: string;
+      try {
+        ({ pathname } = new URL(req.url || '/', 'https://localhost'));
+      } catch {
+        socket.destroy();
+        return;
+      }
       if (pathname !== WS.PATH) {
         socket.destroy();
         return;
@@ -409,26 +415,10 @@ export class RemoteServer {
     });
 
     ws.on('close', () => {
-      if (client.authDeadline) clearTimeout(client.authDeadline);
-      this.clients.delete(client);
-      // B+：断开的 web 持有者释放所有权，桌面端回到原生尺寸。
-      this.dropGeoForce(client.id);
-      for (const { id } of this.geo.dropClient(client.id)) {
-        this.broadcastGeo(id);
-      }
+      this.cleanupClient(client);
     });
     ws.on('error', () => {
-      if (client.authDeadline) clearTimeout(client.authDeadline);
-      this.clients.delete(client);
-      this.dropGeoForce(client.id);
-      for (const { id } of this.geo.dropClient(client.id)) {
-        this.broadcastGeo(id);
-      }
-      try {
-        ws.terminate();
-      } catch {
-        /* already dead */
-      }
+      this.cleanupClient(client, true);
     });
 
     if (pendingAuth) {
@@ -514,8 +504,8 @@ export class RemoteServer {
           return;
         }
         const nonce = client.authNonce ?? '';
-        client.authNonce = null; // 单次有效（AuthManager 侧同样即焚）
-        const verdict = this.auth.verifyRelayMac(nonce, msg.mac);
+        client.authNonce = null; // 单次有效
+        const verdict = this.auth.verifyRelayChallenge(nonce, msg.mac);
         if (verdict.locked) {
           this.failWith(client, WS.ERROR_CODES.RATE_LIMITED, 'too many relay auth failures');
           return;
@@ -576,20 +566,30 @@ export class RemoteServer {
         // 必须是本机存在的绝对路径可执行文件（faccessSync X_OK），cwd
         // 必须是已存在的目录（realpath 收敛相对段）。攻击面：任意二进制
         // 以完整主进程环境执行。
+        let resolvedShell = msg.shell;
         if (typeof msg.shell === 'string' && msg.shell.length > 0) {
-          if (!path.isAbsolute(msg.shell) || msg.shell.length > 256) {
-            this.sendTo(client, { type: 'error', code: WS.ERROR_CODES.BAD_MESSAGE, message: `invalid shell path` } as WsErrorMsg);
-            return;
-          }
-          try { fs.accessSync(msg.shell, fs.constants.X_OK); }
-          catch {
-            this.sendTo(client, { type: 'error', code: WS.ERROR_CODES.BAD_MESSAGE, message: `shell not executable: ${msg.shell}` } as WsErrorMsg);
-            return;
+          if (process.platform === 'win32' && /^(powershell(\.exe)?|pwsh(\.exe)?|cmd(\.exe)?)$/i.test(msg.shell)) {
+            resolvedShell = msg.shell;
+          } else {
+            if (!path.isAbsolute(msg.shell) || msg.shell.length > 256) {
+              this.sendTo(client, { type: 'error', code: WS.ERROR_CODES.BAD_MESSAGE, message: `invalid shell path` } as WsErrorMsg);
+              return;
+            }
+            try {
+              const st = fs.statSync(msg.shell);
+              if (!st.isFile()) throw new Error('not a file');
+              fs.accessSync(msg.shell, fs.constants.X_OK);
+            } catch {
+              this.sendTo(client, { type: 'error', code: WS.ERROR_CODES.BAD_MESSAGE, message: `shell not executable: ${msg.shell}` } as WsErrorMsg);
+              return;
+            }
           }
         }
+        let resolvedCwd = msg.cwd;
         if (typeof msg.cwd === 'string' && msg.cwd.length > 0) {
           try {
-            const st = fs.statSync(fs.realpathSync(msg.cwd));
+            resolvedCwd = fs.realpathSync(msg.cwd);
+            const st = fs.statSync(resolvedCwd);
             if (!st.isDirectory()) throw new Error('not a directory');
           } catch {
             this.sendTo(client, { type: 'error', code: WS.ERROR_CODES.BAD_MESSAGE, message: `invalid cwd` } as WsErrorMsg);
@@ -597,10 +597,11 @@ export class RemoteServer {
           }
         }
         try {
-          const info = this.registry.create({ cols: 80, rows: 24, shell: msg.shell, cwd: msg.cwd });
+          const info = this.registry.create({ cols: 80, rows: 24, shell: resolvedShell, cwd: resolvedCwd });
           // B+：web 创建的会话，创建端即时持有几何所有权（随后首个 resize
           // 落地即同步本端尺寸）。失败不影响会话本身。
-          this.geo.claim(info.id, client.id, { force: true });
+          const claim = this.geo.claim(info.id, client.id, { force: true });
+          if (claim.changed) this.broadcastGeo(info.id);
         } catch (err) {
           // P1：失败必须告知请求方——静默吞掉=web 用户点新标签页无任何反馈。
           // eslint-disable-next-line no-console
@@ -776,6 +777,10 @@ export class RemoteServer {
 
     on('exit', (payload: ExitPayload) => {
       this.geo.forget(payload.id); // B+：会话消失，所有权状态一并清理
+      const suffix = `:${payload.id}`;
+      for (const key of this.geoForceLast.keys()) {
+        if (key.endsWith(suffix)) this.geoForceLast.delete(key);
+      }
       const msg: WsExitMsg = { type: 'exit', id: payload.id, exitCode: payload.exitCode };
       for (const client of this.clients) {
         if (client.attached.has(payload.id)) {
@@ -809,6 +814,28 @@ export class RemoteServer {
 
   // ---------- heartbeat + slow-client sweeps ----------
 
+  /** 统一清理断开/异常/超时客户端，确保 authDeadline 与 geo 所有权不泄漏。 */
+  private cleanupClient(client: ClientState, terminate = false): void {
+    if (client.authDeadline) {
+      clearTimeout(client.authDeadline);
+      client.authDeadline = null;
+    }
+    const existed = this.clients.delete(client);
+    if (existed) {
+      this.dropGeoForce(client.id);
+      for (const { id } of this.geo.dropClient(client.id)) {
+        this.broadcastGeo(id);
+      }
+    }
+    if (terminate) {
+      try {
+        client.ws.terminate();
+      } catch {
+        /* already dead */
+      }
+    }
+  }
+
   /** P1：客户端断开时清掉它的 force 限流记录（防 Map 无界增长）。 */
   private dropGeoForce(clientId: string): void {
     const prefix = `${clientId}:`;
@@ -819,24 +846,22 @@ export class RemoteServer {
 
   private startHeartbeat(): void {
     this.heartbeatTimer = setInterval(() => {
-      for (const client of this.clients) {
+      for (const client of [...this.clients]) {
         if (!client.sawPong) {
-          client.ws.terminate();
-          this.clients.delete(client);
+          this.cleanupClient(client, true);
           continue;
         }
         // Slow-client sweep: a browser that stopped draining its socket
         // gets cut so the PTY read loop never blocks on it (risk R2).
         if (client.ws.bufferedAmount > this.slowClientBytes) {
-          client.ws.terminate();
-          this.clients.delete(client);
+          this.cleanupClient(client, true);
           continue;
         }
         client.sawPong = false;
         try {
           client.ws.ping();
         } catch {
-          this.clients.delete(client);
+          this.cleanupClient(client, true);
         }
       }
     }, this.heartbeatIntervalMs);
@@ -870,14 +895,13 @@ export class RemoteServer {
   private rawSend(client: ClientState, wire: string): void {
     if (!this.clients.has(client) || client.ws.readyState !== WebSocket.OPEN) return;
     if (client.ws.bufferedAmount > this.slowClientBytes) {
-      client.ws.terminate();
-      this.clients.delete(client);
+      this.cleanupClient(client, true);
       return;
     }
     try {
       client.ws.send(wire);
     } catch {
-      this.clients.delete(client);
+      this.cleanupClient(client, true);
     }
   }
 }

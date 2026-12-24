@@ -192,6 +192,29 @@ export class AuthManager {
     return { ok: false, locked: !!updated && updated.lockedUntil > now };
   }
 
+  /**
+   * 校验由调用方按连接绑定的单次有效 nonce（避免跨连接 256 上限驱逐导致
+   * 未认证连接洪泛锁死合法中继客户端）。调用方须确保 nonce 由
+   * crypto.randomBytes(32) 生成、单次即焚且带短 TTL。
+   */
+  verifyRelayChallenge(nonce: string, mac: string): { ok: boolean; locked: boolean } {
+    const now = Date.now();
+    const rec = this.ips.get(AuthManager.RELAY_KEY);
+    if (rec && rec.lockedUntil > now) {
+      return { ok: false, locked: true };
+    }
+    const expected = nonce
+      ? crypto.createHmac('sha256', this.accessToken).update(nonce).digest('hex')
+      : '';
+    if (expected && /^[0-9a-f]{64}$/.test(mac) && crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(mac, 'hex'))) {
+      this.ips.delete(AuthManager.RELAY_KEY);
+      return { ok: true, locked: false };
+    }
+    this.recordFailure(AuthManager.RELAY_KEY, now);
+    const updated = this.ips.get(AuthManager.RELAY_KEY);
+    return { ok: false, locked: !!updated && updated.lockedUntil > now };
+  }
+
   /** Rotate the access token and invalidate every existing session. */
   rotateToken(): string {
     this.accessToken = generateAccessToken();

@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryStore } from './store.mjs';
 import { RelayServer } from './server.mjs';
+import { RateLimiter } from './ratelimit.mjs';
 
 describe('MemoryStore.issueSubCode TTL validation', () => {
   it('非法 ttlHours 回退默认 6h（不得产生 NaN 永不过期子码）', () => {
@@ -57,5 +58,26 @@ describe('RelayServer master lifecycle reap', () => {
 
     srv.sweep();
     expect(reaps).toBe(1); // 第二轮不再因同一过期主码重复收割
+  });
+});
+
+describe('MemoryStore.renewSubCode & RateLimiter regressions', () => {
+  it('renewSubCode with days does not downgrade a permanent subcode', () => {
+    const store = new MemoryStore();
+    const rec = store.issueSubCode('ch1', { ttlHours: 6 });
+    store.renewSubCode(rec.id, { permanent: true });
+    expect(rec.expiresAt).toBeNull();
+    const after = store.renewSubCode(rec.id, { days: 7 });
+    expect(after.expiresAt).toBeNull();
+  });
+
+  it('RateLimiter keeps active lock when lockMs > windowMs', async () => {
+    const rl = new RateLimiter({ windowMs: 20, lockMs: 120, maxFailures: 1 });
+    expect(rl.fail('ip1')).toBe(true);
+    expect(rl.isLocked('ip1')).toBe(true);
+    await new Promise((r) => setTimeout(r, 35));
+    // Window elapsed, lock still active — another fail must NOT clear the lock
+    expect(rl.fail('ip1')).toBe(true);
+    expect(rl.isLocked('ip1')).toBe(true);
   });
 });

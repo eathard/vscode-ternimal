@@ -35,7 +35,10 @@ export class PtyManager extends EventEmitter {
     // CLI in the terminal (claude, git, ls). Strip them — every tab starts
     // with a neutral color environment. (Verified: claude logo went orange
     // the moment NO_COLOR stopped leaking in.)
-    for (const k of ['NO_COLOR', 'CLICOLOR', 'FORCE_COLOR', 'CLICOLOR_FORCE']) {
+    for (const k of [
+      'NO_COLOR', 'CLICOLOR', 'FORCE_COLOR', 'CLICOLOR_FORCE',
+      'TERNIMAL_TOKEN', 'TERNIMAL_RELAY_MASTER', 'TERNIMAL_RELAY_URL',
+    ]) {
       delete (options.env as Record<string, string | undefined>)[k];
     }
 
@@ -66,15 +69,26 @@ export class PtyManager extends EventEmitter {
   write(id: string, data: string): void {
     const ptyProcess = this.instances.get(id);
     if (ptyProcess) {
-      ptyProcess.write(data);
+      try {
+        ptyProcess.write(data);
+      } catch {
+        // PTY may have exited in the OS before onExit fires
+      }
     }
   }
 
   resize(id: string, cols: number, rows: number): void {
     const ptyProcess = this.instances.get(id);
     if (ptyProcess) {
-      // Guard against zero/negative dimensions (from VS Code terminalProcess.ts:532-568)
-      ptyProcess.resize(Math.max(cols, 1), Math.max(rows, 1));
+      if (!Number.isFinite(cols) || !Number.isFinite(rows)) return;
+      // Guard against zero/negative/oversized dimensions (from VS Code terminalProcess.ts:532-568)
+      const safeCols = Math.min(Math.max(Math.round(cols), 1), 1000);
+      const safeRows = Math.min(Math.max(Math.round(rows), 1), 1000);
+      try {
+        ptyProcess.resize(safeCols, safeRows);
+      } catch {
+        // PTY may have exited in the OS before onExit fires
+      }
     }
   }
 

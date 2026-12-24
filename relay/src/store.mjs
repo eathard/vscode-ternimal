@@ -101,6 +101,7 @@ export class MemoryStore {
       rec.expiresAt = null;
       return rec;
     }
+    if (rec.expiresAt === null) return rec; // already permanent
     const days = Math.min(365, Math.max(1, Number(opts.days) || 1));
     const base = rec.expiresAt && rec.expiresAt > Date.now() ? rec.expiresAt : Date.now();
     rec.expiresAt = base + days * 86_400_000;

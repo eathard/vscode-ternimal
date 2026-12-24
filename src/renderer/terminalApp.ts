@@ -334,16 +334,23 @@ export class TerminalApp {
     const serverIds = new Set(tabs.map((t) => t.id));
 
     // Drop local tabs whose session is gone (remote close / natural exit
-    // handled elsewhere). disposeTab only — the session is already dead.
+    // handled elsewhere). Remove all gone tabs BEFORE reselecting active
+    // so we never switch/attach to a session that is also being dropped.
+    let activeRemoved = false;
     for (const id of Array.from(this.tabs.keys())) {
       if (!serverIds.has(id)) {
-        this.disposeTab(id);
+        if (this.activeTabId === id) activeRemoved = true;
+        this.disposeTab(id, /* reselect */ false);
       }
     }
 
     // Adopt sessions not yet known locally (created remotely in M2).
     for (const info of tabs) {
       this.addTabFromInfo(info, { activate: false });
+    }
+
+    if (activeRemoved) {
+      this.reselectActiveTab();
     }
 
     // Follow-mode tabs track the session's live geometry (owner resized).
@@ -366,7 +373,6 @@ export class TerminalApp {
     const previousId = this.activeTabId;
     const changed = id !== previousId;
     this.activeTabId = id;
-    if (changed) this.onTabActivated?.(id);
 
     // Pending soft-key combos never survive a tab switch (one-shot
     // semantics belong to the tab the user is looking at).
@@ -384,7 +390,12 @@ export class TerminalApp {
     if (tab) {
       tab.show();
       this.tabBar.setActive(id);
+      if (changed && this.searchBar.isVisible()) {
+        this.searchBar.show(tab.wrapper);
+      }
     }
+    // Notify AFTER attach so remote geo-claim sees client.attached.has(id).
+    if (changed) this.onTabActivated?.(id);
   }
 
   /** User-initiated close: kill the session, then tear down local UI. */
@@ -430,38 +441,51 @@ export class TerminalApp {
     this.clearPendingMods();
   }
 
-  /** Local-only teardown: unsubscribe, remove DOM, fix active tab. */
-  private disposeTab(id: string): void {
+  /** Local-only teardown: unsubscribe, remove DOM, optionally fix active tab. */
+  private disposeTab(id: string, reselect = true): void {
     const tab = this.tabs.get(id);
     if (!tab) return;
 
+    if (this.activeTabId === id && this.searchBar.isVisible()) {
+      this.searchBar.reset();
+    }
     tab.dispose();
     this.tabs.delete(id);
+    this.createdHere.delete(id);
+    this.reconnectHeal.delete(id);
     this.tabBar.removeTab(id);
 
-    // Switch to another tab if we disposed the active one
     if (this.activeTabId === id) {
-      const remaining = Array.from(this.tabs.keys());
-      if (remaining.length > 0) {
-        this.switchTab(remaining[remaining.length - 1]);
+      if (reselect) {
+        this.reselectActiveTab();
       } else {
         this.activeTabId = null;
-        // No tabs left - create a new one
-        this.newTab().catch((err) => console.error('[Ternimal] newTab failed:', err));
       }
     }
   }
 
+  private reselectActiveTab(): void {
+    const remaining = Array.from(this.tabs.keys());
+    if (remaining.length > 0) {
+      this.switchTab(remaining[remaining.length - 1]);
+    } else {
+      this.activeTabId = null;
+      // No tabs left - create a new one
+      this.newTab().catch((err) => console.error('[Ternimal] newTab failed:', err));
+    }
+  }
+
   private handleKeyDown(e: KeyboardEvent): void {
+    const key = e.key.toLowerCase();
     // Ctrl+Shift+T: New tab
-    if (e.ctrlKey && e.shiftKey && e.key === 'T') {
+    if (e.ctrlKey && e.shiftKey && key === 't') {
       e.preventDefault();
       this.newTab().catch((err) => console.error('[Ternimal] newTab failed:', err));
       return;
     }
 
     // Ctrl+W: Close tab
-    if (e.ctrlKey && !e.shiftKey && e.key === 'w') {
+    if (e.ctrlKey && !e.shiftKey && key === 'w') {
       e.preventDefault();
       if (this.activeTabId) {
         this.closeTab(this.activeTabId);
@@ -473,6 +497,7 @@ export class TerminalApp {
     if (e.ctrlKey && e.key === 'Tab') {
       e.preventDefault();
       const ids = Array.from(this.tabs.keys());
+      if (ids.length === 0) return;
       const currentIdx = ids.indexOf(this.activeTabId || '');
       const nextIdx = e.shiftKey
         ? (currentIdx - 1 + ids.length) % ids.length
@@ -482,7 +507,7 @@ export class TerminalApp {
     }
 
     // Ctrl+Shift+F: Search
-    if (e.ctrlKey && e.shiftKey && e.key === 'F') {
+    if (e.ctrlKey && e.shiftKey && key === 'f') {
       e.preventDefault();
       const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
       if (tab) {
@@ -492,7 +517,7 @@ export class TerminalApp {
     }
 
     // Ctrl+Shift+L: Toggle theme
-    if (e.ctrlKey && e.shiftKey && e.key === 'L') {
+    if (e.ctrlKey && e.shiftKey && key === 'l') {
       e.preventDefault();
       const current = this.themeManager.getCurrentThemeName();
       this.themeManager.setTheme(current === 'dark' ? 'light' : 'dark');

@@ -192,22 +192,29 @@ export class WebSocketTransport implements TerminalTransport {
     });
   }
 
+  private createWaiterBaselines = new Set<Set<string>>();
+
   createTab(opts: CreateTabOptions): Promise<SessionInfo> {
-    this.send({
+    const raw = JSON.stringify({
       type: 'create',
       shell: opts.shell,
       cwd: opts.cwd,
     });
+    this.sendRaw(raw);
     // Resolve when a session unknown to this client appears in a tabs
     // broadcast (reconcileTabs dedupes by id, so overlap is harmless).
     // Baseline snapshot at call time: the tabs handler updates knownIds
     // BEFORE notifying listeners, so comparing against the live set would
     // never see the new session as fresh.
     const baseline = new Set(this.knownIds);
+    this.createWaiterBaselines.add(baseline);
     return new Promise((resolve, reject) => {
       let check: (tabs: SessionInfo[]) => void;
       const timer = setTimeout(() => {
         this.listeners.tabs = this.listeners.tabs.filter((l) => l !== check);
+        this.createWaiterBaselines.delete(baseline);
+        const idx = this.outbox.indexOf(raw);
+        if (idx !== -1) this.outbox.splice(idx, 1);
         reject(new Error('createTab: no new session appeared (timeout)'));
       }, REQUEST_TIMEOUT_MS);
       check = (tabs: SessionInfo[]) => {
@@ -215,6 +222,8 @@ export class WebSocketTransport implements TerminalTransport {
         if (fresh) {
           clearTimeout(timer);
           this.listeners.tabs = this.listeners.tabs.filter((l) => l !== check);
+          this.createWaiterBaselines.delete(baseline);
+          for (const other of this.createWaiterBaselines) other.add(fresh.id);
           resolve(fresh);
         }
       };
@@ -283,10 +292,12 @@ export class WebSocketTransport implements TerminalTransport {
   }
 
   claimGeometry(id: string, force?: boolean): void {
+    if (!this.isReadyForTraffic()) return;
     this.send({ type: 'geo-claim', id, ...(force ? { force: 1 } : {}) });
   }
 
   releaseGeometry(id: string): void {
+    if (!this.isReadyForTraffic()) return;
     this.send({ type: 'geo-release', id });
   }
 
@@ -366,8 +377,9 @@ export class WebSocketTransport implements TerminalTransport {
     this.e2eeQueue = Promise.resolve();
     this.e2eeInQueue = Promise.resolve();
     this.relayNonce = '';
+    this.geoClientIdValue = '';
 
-    if (this.relay) this.setGate('connecting');
+    this.setGate('connecting');
     let ws: any;
     try {
       ws = this.wsOptions
@@ -411,6 +423,7 @@ export class WebSocketTransport implements TerminalTransport {
       if (!this.relay) {
         this.clearHandshakeTimer();
         this.reconnectAttempt = 0;
+        this.setGate('ready');
       }
       this.e2eeKey = null; // 新连接新会话：重连后按新挑战重新派生
       if (this.relay) {
@@ -605,9 +618,12 @@ export class WebSocketTransport implements TerminalTransport {
       const key = await deriveSessionKey(this.relay!.token, this.relayNonce);
       if (this.closedByUser || gen !== this.connGen) return;
       this.e2eeKey = key;
-      // P2：冲洗密钥派生期间缓冲的 secure 帧（见 handleMessage case）。
+      // P2：冲洗密钥派生期间缓冲的 secure 帧（见 handleMessage case），
+      // 等待它们全部解密并分发（尤其是 tabs 帧 pruned 过期 attachedIds）后再放行 relayAuthOk。
       const queued = this.pendingSecure.splice(0);
       for (const fr of queued) this.handleMessage(fr, gen);
+      await this.e2eeInQueue;
+      if (this.closedByUser || gen !== this.connGen) return;
       this.relayAuthOk();
     } catch (err) {
       if (this.closedByUser || gen !== this.connGen) return;
@@ -625,6 +641,7 @@ export class WebSocketTransport implements TerminalTransport {
     } catch {
       return; // protocol violation; server closes such peers anyway
     }
+    if (!msg || typeof msg !== 'object') return;
 
     switch (msg.type) {
       case 'tabs': {
@@ -705,10 +722,15 @@ export class WebSocketTransport implements TerminalTransport {
           // Relay mode has no /login page — surface to the gate UI instead.
           // 宿主侧 error 帧：4005（凭据错）与 4002（鉴权窗被锁）重试无益
           // 且火上浇油——锁定窗口正是被重试续期的，必须立刻停（2026-09-13
-          // 「中继连接中断，正在自动重连…」死循环根因）。其余（4003 无会话
-          // 等）保持瞬态退避。
+          // 「中继连接中断，正在自动重连…」死循环根因）。非致命应用错误
+          // （如 4003 无会话 / 4004 超会话上限）宿主不关 socket，绝不能把
+          // 已就绪连接切回 connecting（否则 isReadyForTraffic() 变 false，
+          // 按键/resize 永久被丢且重连横幅常驻）。
           const fatalHostError = msg.code === 4005 || msg.code === 4002;
-          this.setGate(fatalHostError ? 'denied' : 'connecting', `error ${msg.code}`);
+          if (fatalHostError) {
+            this.clearHandshakeTimer();
+            this.setGate('denied', `error ${msg.code}`);
+          }
         } else if (msg.code === 4001 && typeof window !== 'undefined' && window.location) {
           // AUTH_REQUIRED (M3): land on the login page.
           window.location.href = '/login';

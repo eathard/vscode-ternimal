@@ -2,7 +2,7 @@
 // attach 裁剪用它保证不超 relay /pipe maxPayload），必须保守：任何输入下
 // 估计值 ≥ sealFrame 实际输出长度，否则预算形同虚设。
 import { describe, expect, it } from 'vitest';
-import { estimateSealedWireBytes, sealFrame, deriveSessionKey } from './e2ee';
+import { estimateSealedWireBytes, sealFrame, openFrame, deriveSessionKey } from './e2ee';
 
 async function freshKey(): Promise<CryptoKey> {
   return deriveSessionKey('token', 'nonce');
@@ -29,5 +29,11 @@ describe('estimateSealedWireBytes (budget safety)', () => {
     const estimate = estimateSealedWireBytes(plain);
     expect(estimate - sealed.length).toBeLessThanOrEqual(64);
     expect(estimate - sealed.length).toBeGreaterThanOrEqual(0);
+  });
+
+  it('openFrame returns null on non-object JSON payloads', async () => {
+    const key = await freshKey();
+    expect(await openFrame(key, 'null')).toBeNull();
+    expect(await openFrame(key, '123')).toBeNull();
   });
 });

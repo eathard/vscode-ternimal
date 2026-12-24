@@ -86,7 +86,7 @@ export async function openFrame(key: CryptoKey, wire: string): Promise<string | 
   } catch {
     return null;
   }
-  if (typeof env.iv !== 'string' || typeof env.ct !== 'string') return null;
+  if (!env || typeof env !== 'object' || typeof env.iv !== 'string' || typeof env.ct !== 'string') return null;
   try {
     const pt = await globalThis.crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: fromBase64(env.iv) },

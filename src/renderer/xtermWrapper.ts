@@ -75,6 +75,12 @@ export class XtermWrapper implements IXtermWrapper {
       this.enableWebgl();
     }
 
+    // Listen for terminal resize events (from fitAddon) BEFORE initial fit
+    // so the caller receives the real viewport size immediately.
+    this.terminal.onResize(({ cols, rows }) => {
+      this.resizeCallbacks.forEach((cb) => cb(cols, rows));
+    });
+
     // Initial fit
     this.fitAddon.fit();
 
@@ -93,6 +99,8 @@ export class XtermWrapper implements IXtermWrapper {
           if (text) {
             this.terminal.paste(text);
           }
+        }).catch(() => {
+          /* clipboard unavailable or tab disposed */
         });
       }
     });
@@ -103,11 +111,6 @@ export class XtermWrapper implements IXtermWrapper {
       this.refit();
     });
     this.resizeObserver.observe(container);
-
-    // Listen for terminal resize events (from fitAddon)
-    this.terminal.onResize(({ cols, rows }) => {
-      this.resizeCallbacks.forEach((cb) => cb(cols, rows));
-    });
   }
 
   private enableWebgl(): void {
@@ -187,7 +190,7 @@ export class XtermWrapper implements IXtermWrapper {
   private applyFollowScale(): void {
     const el = this.terminal.element;
     const parent = el?.parentElement;
-    if (!el || !parent) return;
+    if (!el || !parent || !parent.clientWidth || !parent.clientHeight) return;
     // 根元素宽度跟随容器（100%），真实自然尺寸在 .xterm-screen（cols×行高）。
     // 先把根宽固定为自然宽，再整体缩放——否则缩的是容器宽而非内容宽。
     const screen = el.querySelector<HTMLElement>('.xterm-screen');

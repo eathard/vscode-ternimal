@@ -76,7 +76,7 @@ if (cmd === 'list-masters') {
   if (!all.length) { console.log('（无主码）'); process.exit(0); }
   const now = Date.now();
   for (const m of all) {
-    const st = m.permanent ? '永久' : m.revoked ? '已吊销' : m.expiresAt <= now ? '已过期' : '有效';
+    const st = m.permanent ? '永久' : m.revoked ? '已吊销' : (m.expiresAt != null && m.expiresAt <= now) ? '已过期' : '有效';
     const until = m.expiresAt ? new Date(m.expiresAt).toISOString().replace('T', ' ').slice(0, 16) : '-';
     console.log(`${m.hash.slice(0, 8)}  ${st.padEnd(4)}  到期=${until}  ${m.label}`);
   }
@@ -87,6 +87,7 @@ if (cmd === 'renew-master') {
   const id = args._[1];
   const days = args.days ? Number(args.days) : 30;
   if (!id) die('用法: renew-master <id前8位> [--days 30]');
+  if (!Number.isFinite(days) || days <= 0 || days > 3650) die('--days 取值 (0, 3650]，支持小数');
   const cfg = loadConfig(configFile);
   const m = (cfg.masters ?? []).find((x) => x.hash.startsWith(id));
   if (!m) die('未找到该主码（或为 legacy 永久码，无需续期）');
@@ -164,7 +165,7 @@ if (cmd === 'serve') {
   if (!cfg.tls && !isLoopback && !args.insecure) {
     die('明文监听非 loopback 地址需显式 --insecure（生产请用 Caddy 前置或 config.tls，见 relay/README.md）');
   }
-  if (cfg.masterHashes.length === 0 && !args.insecure) {
+  if ((cfg.masterHashes?.length ?? 0) === 0 && (cfg.masters?.length ?? 0) === 0 && !args.insecure) {
     console.warn('[relay-cli] 警告：配置中无主码，先运行 add-master（当前仅 --insecure 模式可空跑）');
   }
   const server = new RelayServer({ config: cfg, host, port, webRoot: webRoot || undefined, configFile });

@@ -44,6 +44,7 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
   private cfg: RelayPluginConfig | null = null;
   private state: RelayPluginState = 'stopped';
   private stopping = false;
+  private stopPromise: Promise<void> | null = null;
   private restartAttempts = 0;
   private restartTimer: NodeJS.Timeout | null = null;
   private lastPid = 0;
@@ -78,18 +79,24 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
 
   start(cfg: RelayPluginConfig): void {
     if (this.child) return;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
     this.cfg = cfg;
     this.stopping = false;
     this.spawn();
   }
 
   private spawn(): void {
-    if (!this.cfg) return;
+    if (!this.cfg || this.child) return;
     this.state = 'starting';
     const childEnv = { ...process.env };
     if (this.cfg?.caPath) {
       // 自签 relay（如 Caddy internal CA）：子进程 Node 信任该根证书
       caEnvSet(childEnv, this.cfg.caPath);
+    } else {
+      delete childEnv.NODE_EXTRA_CA_CERTS;
     }
     const child = utilityProcess.fork(RelayPluginHost.modulePath(), [], {
       serviceName: 'ternimal-relay-plugin',
@@ -98,7 +105,10 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
     });
     this.child = child;
 
-    child.on('message', (msg: Record<string, unknown>) => this.onChildMessage(msg));
+    child.on('message', (msg: Record<string, unknown>) => {
+      if (this.child !== child) return;
+      this.onChildMessage(msg);
+    });
     child.once('exit', (code) => {
       // 若 stop() 强杀超时后已 start() 拉起新子进程，忽略旧子进程迟到的 exit 事件，
       // 防止误置空新 child 引用或触发双进程并行。
@@ -158,7 +168,16 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
 
   /** 停止并卸载：通知 → 3s 宽限 → 强杀（TC-R2-03/04）。 */
   async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopPromise = this.doStop().finally(() => {
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
+  }
+
+  private async doStop(): Promise<void> {
     this.stopping = true;
+    this.restartAttempts = 0;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
       this.restartTimer = null;
@@ -181,15 +200,27 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
         /* already dead */
       }
     }, 3000);
-    await Promise.race([exited, new Promise((r) => setTimeout(r, 3500))]);
-    clearTimeout(force);
+    let maxWait: NodeJS.Timeout | null = null;
+    try {
+      await Promise.race([
+        exited,
+        new Promise<void>((r) => {
+          maxWait = setTimeout(r, 3500);
+        }),
+      ]);
+    } finally {
+      clearTimeout(force);
+      if (maxWait) clearTimeout(maxWait);
+    }
     try {
       child.kill();
     } catch {
       /* already dead */
     }
-    this.child = null;
-    this.state = 'stopped';
+    if (this.child === child) {
+      this.child = null;
+      this.state = 'stopped';
+    }
     this.rejectAllPending(new Error('relay plugin stopped'));
   }
 
@@ -205,7 +236,11 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
 
   async issueSubCode(label?: string, ttlHours?: number): Promise<{ subCode: string; id: string; expiresAt: number }> {
     const reply = (await this.request({ cmd: 'issue-subcode', label, ttlHours })) as Record<string, unknown>;
-    return reply as unknown as { subCode: string; id: string; expiresAt: number };
+    return {
+      subCode: String(reply['subCode'] ?? ''),
+      id: String(reply['subCodeId'] ?? reply['id'] ?? ''),
+      expiresAt: Number(reply['expiresAt'] ?? 0),
+    };
   }
 
   async listSubCodes(): Promise<unknown[]> {
@@ -240,7 +275,13 @@ export class RelayPluginHost extends (EventEmitter as new () => RelayPluginEvent
         if (this.pending.delete(id)) reject(new Error('relay plugin request timeout'));
       }, 10_000);
       this.pending.set(id, { resolve, reject, timer });
-      this.child!.postMessage({ type: 'cmd', id, ...payload });
+      try {
+        this.child.postMessage({ type: 'cmd', id, ...payload });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 }

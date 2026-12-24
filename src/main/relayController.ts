@@ -50,6 +50,8 @@ export class RelayController {
   private readonly deps: RelayControllerDeps;
   private readonly host = new RelayPluginHost();
   private lastStatus: RelayStatusEvent = { state: 'stopped', detail: '', pipes: 0, pid: 0 };
+  private shuttingDown = false;
+  private applyQueue: Promise<unknown> = Promise.resolve();
 
   constructor(deps: RelayControllerDeps) {
     this.deps = deps;
@@ -119,6 +121,13 @@ export class RelayController {
 
   /** Settings panel save: persist + immediate plugin restart when possible. */
   async applySettings(patch: Partial<RelaySettingsDto>): Promise<RelaySettingsDto> {
+    const run = () => this.doApplySettings(patch);
+    const result = this.applyQueue.then(run, run);
+    this.applyQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async doApplySettings(patch: Partial<RelaySettingsDto>): Promise<RelaySettingsDto> {
     const cfg = this.deps.configStore.load();
     const next = {
       ...cfg.relay,
@@ -138,10 +147,14 @@ export class RelayController {
     this.deps.setE2EE?.(process.env.TERNIMAL_RELAY_E2EE === '1' || next.e2ee);
 
     const eff = this.effective();
+    if (this.shuttingDown) {
+      await this.host.stop();
+      return this.effective();
+    }
     if (this.envOverride()) {
       // 测试/恢复通道：环境优先，仅重启插件对齐
       await this.host.stop();
-      this.startPlugin(eff.url, eff.masterCode);
+      if (!this.shuttingDown) this.startPlugin(eff.url, eff.masterCode);
       return this.effective();
     }
     if (!eff.enabled) {
@@ -154,23 +167,21 @@ export class RelayController {
       return this.effective();
     }
     await this.host.stop();
-    this.startPlugin(eff.url, eff.masterCode);
+    if (!this.shuttingDown) this.startPlugin(eff.url, eff.masterCode);
     return this.effective();
   }
 
   async stopForShutdown(): Promise<void> {
+    this.shuttingDown = true;
     await this.host.stop();
   }
 
   /** 退出时清除主码（偏执模式，§4.1）— 由唯一退出路径调用。 */
   handleExitClearMaster(): void {
-    const eff = this.effective();
-    if (!eff.enabled || !eff.clearMasterCodeOnExit) return;
     const raw = this.deps.configStore.load().relay;
-    if (raw.masterCode) {
-      this.deps.configStore.save({ relay: { ...raw, masterCode: '' } });
-      console.warn('[Ternimal] relay masterCode cleared on exit (clearMasterCodeOnExit)');
-    }
+    if (!raw.clearMasterCodeOnExit || !raw.masterCode) return;
+    this.deps.configStore.save({ relay: { ...raw, masterCode: '' } });
+    console.warn('[Ternimal] relay masterCode cleared on exit (clearMasterCodeOnExit)');
   }
 
   get pluginRunning(): boolean {
@@ -191,7 +202,7 @@ export class RelayController {
     }
     const eff = this.effective();
     const sub = await this.host.issueSubCode(label ?? 'share', ttlHours);
-    const url = `${eff.url.replace(/\/+$/, '')}/#S=${sub.subCode}&T=${encodeURIComponent(this.deps.auth.getToken())}`;
+    const url = `${eff.url.replace(/\/+$/, '')}/#S=${encodeURIComponent(sub.subCode)}&T=${encodeURIComponent(this.deps.auth.getToken())}`;
     return { url, subCode: sub.subCode, expiresAt: sub.expiresAt };
   }
 
@@ -214,7 +225,7 @@ export class RelayController {
     // 防浏览器 URL 级缓存：同一子码每次查看都附带唯一时间 id（36 进制毫秒）。
     // 片段参数不进服务器日志；web 端 parseRelayHash 按 key 取 S/T，未知键被忽略。
     const ts = Date.now().toString(36);
-    const url = `${eff.url.replace(/\/+$/, '')}/#S=${sub.code}&T=${encodeURIComponent(this.deps.auth.getToken())}&ts=${ts}`;
+    const url = `${eff.url.replace(/\/+$/, '')}/#S=${encodeURIComponent(sub.code)}&T=${encodeURIComponent(this.deps.auth.getToken())}&ts=${ts}`;
     let qrDataUrl = '';
     try {
       qrDataUrl = await QRCode.toDataURL(url, {

@@ -90,24 +90,20 @@ export function mountSoftKeys(app: TerminalApp): HTMLElement {
     }
     e.preventDefault();
   };
-  (bar.querySelector('.sk-handle') as HTMLButtonElement).addEventListener(
-    'pointerdown',
-    startDrag
-  );
   bar.addEventListener('pointerdown', (e) => {
     if ((e.target as HTMLElement).closest('button.sk-mod, button.sk-direct, button.sk-arrow')) return;
     startDrag(e);
   });
-  bar.addEventListener('pointermove', (e) => {
+  window.addEventListener('pointermove', (e) => {
     if (!dragging) return;
     positionBar(e.clientX - offX, e.clientY - offY);
   });
-  bar.addEventListener('pointerup', () => {
+  window.addEventListener('pointerup', () => {
     if (!dragging) return;
     dragging = false;
     savePos();
   });
-  bar.addEventListener('pointercancel', () => {
+  window.addEventListener('pointercancel', () => {
     dragging = false;
   });
 
@@ -145,7 +141,7 @@ export function mountSoftKeys(app: TerminalApp): HTMLElement {
     } catch {
       /* ignore corrupt entries */
     }
-    if (pos) {
+    if (pos && typeof pos.x === 'number' && Number.isFinite(pos.x) && typeof pos.y === 'number' && Number.isFinite(pos.y)) {
       positionBar(pos.x, pos.y);
     } else {
       // default: bottom-center

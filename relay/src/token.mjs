@@ -87,7 +87,13 @@ export async function decodeAccessToken(raw) {
     return { ok: false, error: '口令内容无法解压解析' };
   }
   if (body?.v !== 1) return { ok: false, error: `不支持的口令版本 v=${body?.v}` };
-  if (typeof body.url !== 'string' || !/^https?:\/\//.test(body.url)) {
+  let parsedUrl = null;
+  try {
+    if (typeof body.url === 'string') parsedUrl = new URL(body.url);
+  } catch {
+    parsedUrl = null;
+  }
+  if (!parsedUrl || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') || /[<>"'\s]/.test(body.url)) {
     return { ok: false, error: '口令内地址无效' };
   }
   if (typeof body.master !== 'string' || !body.master.startsWith('trelay_v1_')) {

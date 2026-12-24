@@ -229,8 +229,7 @@ export const ADMIN_JS = `// admin.js — 管理页逻辑：登录 → 总览轮�
           esc(lastIss.code) + '</code>' +
           '<button id="iss-copy" class="primary">复制主码</button>' +
           '<button id="iss-hide">我已保存，隐藏</button></div>' +
-          '<div class="muted">有效期至 ' + new Date(lastIss.expiresAt).toLocaleString() +
-          ' · 到期自动停止 · 续期在下方列表点 +30 天</div>' +
+          '<div class="muted">' + (lastIss.expiresAt ? ('有效期至 ' + new Date(lastIss.expiresAt).toLocaleString() + ' · 到期自动停止 · 续期在下方列表点 +30 天') : '（已从主码列表重新生成接入口令）') + '</div>' +
           (lastIss.token ? '<div class="row" style="margin-top:6px"><b style="color:#d7ba7d">混合口令（发这条即可，App 粘贴即配）</b><button id="tok-copy" class="primary">复制口令</button>' +
           '<button id="tok-dl">下载为txt</button></div>' +
             '<div class="row"><code id="tok-code" style="width:100%;font-size:10px;padding:6px;background:#111;border-radius:6px;word-break:break-all">' + esc(lastIss.token) + '</code></div>' +
@@ -266,9 +265,10 @@ export const ADMIN_JS = `// admin.js — 管理页逻辑：登录 → 总览轮�
       if (tokCopy) {
         tokCopy.onclick = function () {
           var txt = (document.getElementById('tok-code') || {}).textContent || '';
+          var done = function () { tokCopy.textContent = '已复制 ✓'; setTimeout(function () { tokCopy.textContent = '复制口令'; }, 1600); };
           if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(txt).then(function () { tokCopy.textContent = '已复制 ✓'; setTimeout(function () { tokCopy.textContent = '复制口令'; }, 1600); });
-          } else { fallbackCopy(txt); tokCopy.textContent = '已复制 ✓'; }
+            navigator.clipboard.writeText(txt).then(done, function () { fallbackCopy(txt); done(); });
+          } else { fallbackCopy(txt); done(); }
         };
       }
       var tokDl = document.getElementById('tok-dl');
@@ -299,8 +299,7 @@ export const ADMIN_JS = `// admin.js — 管理页逻辑：登录 → 总览轮�
           var code = prompt('粘贴该客户的主码明文（trelay_v1_…）生成混合口令：');
           if (!code) return;
           api('POST', '/api/admin/token', { code: code.trim() }).then(function (j) {
-            lastIss = lastIss || { code: '(已隐藏)', label: '口令生成', expiresAt: 0 };
-            lastIss.token = j.token; lastIss.label = '口令生成';
+            lastIss = { code: '(已隐藏)', label: '口令生成', expiresAt: null, token: j.token };
             render();
           }, function (e) { alert('生成失败: ' + (e && e.message ? e.message : e)); });
         };
@@ -376,7 +375,14 @@ export const ADMIN_JS = `// admin.js — 管理页逻辑：登录 → 总览轮�
           });
         };
       });
-    }).catch(function () { location.reload(); });
+    }).catch(function (err) {
+      if (err && err.message === 'unauthorized') { location.reload(); return; }
+      app.innerHTML = '<div class="login"><div class="card"><b>加载失败</b><div class="muted" style="margin:8px 0">' +
+        esc(err && err.message ? err.message : String(err)) +
+        '</div><button id="retry-btn" class="primary">重试</button></div></div>';
+      var rb = document.getElementById('retry-btn');
+      if (rb) rb.onclick = render;
+    });
   }
 
   function exportCsv() {

@@ -125,17 +125,19 @@ export class SessionRegistry extends EventEmitter {
       // eslint-disable-next-line no-console
       console.error(`[Registry:debug] spawning pty for ${id}...`);
     }
+    const cols = Number.isFinite(request.cols) ? Math.min(Math.max(Math.round(request.cols!), 1), 1000) : 80;
+    const rows = Number.isFinite(request.rows) ? Math.min(Math.max(Math.round(request.rows!), 1), 1000) : 24;
     const info: SessionInfo = {
       id,
       title: 'Terminal',
       pid: 0,
-      cols: request.cols || 80,
-      rows: request.rows || 24,
+      cols,
+      rows,
       shell: request.shell,
       cwd: request.cwd,
       createdAt: Date.now(),
     };
-    const ptyProcess = this.ptyHost.spawn({ ...request, id });
+    const ptyProcess = this.ptyHost.spawn({ ...request, cols, rows, id });
     if (process.env.TERNIMAL_DEBUG) {
       // eslint-disable-next-line no-console
       console.error(`[Registry:debug] spawn returned pid=${ptyProcess.pid}`);
@@ -202,10 +204,19 @@ export class SessionRegistry extends EventEmitter {
   }
 
   dispose(): void {
-    if (this.titleTimer) clearTimeout(this.titleTimer);
-    if (this.tabsTimer) clearTimeout(this.tabsTimer);
+    if (this.titleTimer) {
+      clearInterval(this.titleTimer);
+      this.titleTimer = null;
+    }
+    if (this.tabsTimer) {
+      clearTimeout(this.tabsTimer);
+      this.tabsTimer = null;
+    }
     this.sessions.forEach((entry) => {
-      if (entry.resizeTimer) clearTimeout(entry.resizeTimer);
+      if (entry.resizeTimer) {
+        clearTimeout(entry.resizeTimer);
+        entry.resizeTimer = null;
+      }
     });
   }
 
@@ -214,12 +225,13 @@ export class SessionRegistry extends EventEmitter {
   private applyResize(id: string, entry: SessionEntry): void {
     const pending = entry.pendingResize;
     if (!pending) return;
+    entry.pendingResize = null;
+    if (!Number.isFinite(pending.cols) || !Number.isFinite(pending.rows)) return;
     // Guard against zero/negative dimensions (from VS Code terminalProcess.ts:532-568)
     // P2：上界钳制（1..1000）——1e9 传给 node-pty 的 ioctl/ConPTY 会被
     // 截断为 unsigned short（可能归零），TUI 状态直接损坏。
-    const cols = Math.min(Math.max(pending.cols, 1), 1000);
-    const rows = Math.min(Math.max(pending.rows, 1), 1000);
-    entry.pendingResize = null;
+    const cols = Math.min(Math.max(Math.round(pending.cols), 1), 1000);
+    const rows = Math.min(Math.max(Math.round(pending.rows), 1), 1000);
     if (cols === entry.info.cols && rows === entry.info.rows) return;
 
     entry.info.cols = cols;
